@@ -482,6 +482,314 @@ Cases: do_kill(-1) 必须返回 -E_INVAL（test_lab5_process_control 断言）�
 - 把断点分支改成“两种模式都只打印 + `tf->epc += insn_length(tf->epc)`”，并把这个约束写进 `[SPECIFICATION]` 的 `exception_handler` Case 2。
 - `print_pgdir` 增加叶子页判断：`pgdir[i] & (PTE_R|PTE_W|PTE_X)` 为真就按 GB 区间打印并 `continue`，不再 `KADDR` 下钻；页表指针改用 `current->mm->pgdir`（虚拟地址）。
 
+
+
+
+### 功能模块二：创建加载第一个用户进程功能
+
+**负责人：2411433-李烁菲**
+
+#### 模块功能描述
+
+**需要实现/修改的函数（均在 `kern/process/proc.c`）**
+
+```c
+static struct proc_struct *alloc_proc(void);
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);
+static int init_main(void *arg);
+static int user_main(void *arg);
+static int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_wait(int pid, int *code_store);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static int load_icode(unsigned char *binary, size_t size);
+```
+
+这一模块把系统从“只有内核线程”推进到“第一个用户程序在用户态开始运行”，启动链是：`proc_init` 建 `idleproc` → `init_main`（initproc）创建 `user_main` 线程 → `user_main` 通过内嵌的用户程序二进制符号调用 `kernel_execve` → `do_execve` 回收旧地址空间 → `load_icode` 解析 ELF、建 mm 与页表、装入各 LOAD 段、建用户栈、改写 trapframe → 经 trap 返回路径 `sret` 到用户态。`init_main` 同时负责 `do_wait` 回收所有用户进程，并在最后检查进程数、亲属关系和内存是否复原。
+
+**功能说明**
+
+`kernel_execve` 在 `do_execve` 成功后关中断，再调用 `forkrets(current->tf)`，直接复用 `__trapret` / `RESTORE_ALL` 的用户态返回路径。`RESTORE_ALL` 根据保存的 `sstatus.SPP` 决定是否把内核栈顶写入 `sscratch`，所以 `load_icode` 必须把 `SPP` 清零。这条路径不依赖 `exception_handler` 的任何特殊处理。
+
+`load_icode` 先校验 ELF 头（魔数、程序头表、段内容、入口地址），通过后才分配资源；每个 LOAD 段按页分配、整页清零后再拷贝文件内容，这样 BSS 和页内空隙天然为零；用户栈 vma 覆盖 `USTACKSIZE`，预先分配栈顶 4 页；全部成功后才切换 `satp`、刷新 TLB、改写 trapframe（`sp=USTACKTOP`、`epc=e_entry`、`SPP=0`、`SPIE=1`、`SIE=0`、`SUM=1`）。任一失败路径都会释放已建立的 mm、页表和物理页。
+
+`do_execve` 先把程序名复制到内核栈（旧地址空间随后被销毁），若映像在用户内存里也先拷到内核缓冲区，再切回内核页表、销毁旧 mm，最后装载；装载失败时进程只能 `do_exit`。
+
+`do_wait` 支持特定 pid 与“任意子进程”（pid 为 0 或 -1），对 `code_store` 做 `user_mem_check`；有孩子但都没退出时睡眠并置 `WT_CHILD`，醒来后若发现自己带 `PF_EXITING` 则退出；回收时在关中断下摘除哈希表、进程链表与亲属关系，再释放内核栈和 PCB。
+
+`init_main` 在创建 `user_main` 之前记录空闲页数，循环 `do_wait` 回收全部孩子后断言：`initproc` 没有亲属、`nr_process == 2`、进程链表只剩 `initproc`、空闲页数和内核堆分配量与起点一致。
+
+#### 最终提示词
+
+````markdown
+[PROMPT]
+**任务**：修改文件 kern/process/proc.c，实现“创建并加载第一个用户进程”功能模块。该模块把系统从“只有内核线程”推进到“第一个用户程序在用户态开始运行”：initproc 创建 user_main 线程并等待所有用户进程结束；user_main 选定内嵌在内核镜像中的用户程序，把自己变成用户进程；kernel_execve / do_execve / load_icode 完成地址空间替换、ELF 装载、用户栈建立和回到用户态所需的执行上下文；do_wait 负责回收子进程。需要补全的位置是文件中带 “//lab5 function2 YOUR CODE” 的几处（alloc_proc 后、kernel_thread 后、do_fork 之前、文件末尾）以及旧版 init_main。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留现有代码，只在标记位置补全或替换旧版 init_main；不要修改 do_fork / copy_mm / copy_thread（属于成员 C）、不要修改 syscall.c / trap.c / trapentry.S（属于成员 A）、不要修改 do_exit / do_yield / do_kill（属于功能模块四）；把标记中的 “YOUR CODE” 替换为学号 2411433。文件使用 CRLF 换行，保持原有代码风格与缩进。允许新增 static 辅助函数。注意 C 语言的定义顺序：宏 KERNEL_EXECVE / KERNEL_EXECVE2 要在 user_main 之前，kernel_execve、user_main 要在 init_main 之前。
+
+**输出要求**：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程真实代码为准，不要引入无关功能。完成后用 gcc -fsyntax-only 或 make 确认可以编译。
+
+[RELY]
+
+1) 进程结构（proc.h）：struct proc_struct { state; pid; kstack; need_resched; parent; mm; context; tf; pgdir（物理地址，uintptr_t）; flags; name[PROC_NAME_LEN+1]; list_link; hash_link; exit_code; wait_state; cptr, yptr, optr; }。cptr 指向最年轻的孩子，optr 指向更年长的兄弟，yptr 指向更年轻的兄弟。状态 PROC_UNINIT/SLEEPING/RUNNABLE/ZOMBIE；PF_EXITING；WT_CHILD、WT_INTERRUPTED；PROC_NAME_LEN=15。
+
+2) 本文件已有的 static 辅助：setup_pgdir(mm)、put_pgdir(mm)、put_kstack(proc)、unhash_proc、remove_links、set_links、find_proc、set_proc_name、get_proc_name、forkrets(struct trapframe *)（trapentry.S，把 sp 设为参数后跳入 _trapret）；全局 idleproc / initproc / current / proc_list / nr_process（static int）。
+
+3) 内存与进程管理接口：mm_create()、mm_map(mm,addr,len,vm_flags,NULL)（内部做页对齐并检查 USER_ACCESS）、mm_count_inc/mm_count_dec、exit_mmap(mm)（要求 mm_count==0；其内部的 exit_range 只有在页目录页的 512 项全部无效时才释放它，否则会泄漏其余页表页，pmm.c 已按此修正）、mm_destroy(mm)、pgdir_alloc_page(pgdir,la,perm)（返回的页未清零）、page2kva、PADDR、lsatp(pa)、flush_tlb()、boot_pgdir_pa、user_mem_check(mm,addr,len,write)（mm 为 NULL 时检查的是内核地址范围）、kmalloc/kfree、nr_free_pages()、kallocated()、schedule()、intr_disable()、local_intr_save/local_intr_restore。
+
+4) 常量：VM_READ/WRITE/EXEC/STACK；PTE_V/R/W/X/U/A/D；USTACKTOP=0x80000000、USTACKSIZE=256*PGSIZE、USER_ACCESS(start,end)；SSTATUS_SPP/SPIE/SIE/SUM；CLONE_VM；E_INVAL、E_BAD_PROC、E_NO_MEM、E_INVAL_ELF、E_KILLED。
+
+5) ELF（libs/elf.h）：struct elfhdr { e_magic, e_entry, e_phoff, e_phnum, ... }；struct proghdr { p_type, p_flags, p_offset, p_va, p_filesz, p_memsz, ... }；ELF_MAGIC、ELF_PT_LOAD、ELF_PF_X/W/R。
+
+6) trapframe（trap.h）：gpr（含 sp、a0…）、status、epc、tval、cause，共 36 个 8 字节槽。copy_thread 把子线程 trapframe 放在内核栈最高处（kstack+KSTACKSIZE-sizeof(trapframe)）。RESTORE_ALL 根据 tf->status 中的 SPP 判断返回内核态还是用户态：返回用户态时把“trapframe 之上的内核栈顶”写入 sscratch；SAVE_ALL 靠 sscratch 是否为 0 区分来自用户态还是内核态。
+
+7) 用户程序内嵌方式：Makefile 把 obj/_user_<x>.out 以二进制格式链接进内核，符号为 _binary_obj_user_<x>_out_start / _size；评分脚本通过 make build-<x> 传入 -DTEST=<x> -DTESTSTART=… -DTESTSIZE=…。文件中已有宏 _KERNEL_EXECVE / KERNEL_EXECVE / _KERNEL_EXECVE2 / KERNEL_EXECVE2，其中 _KERNEL_EXECVE 会先打印 kernel_execve: pid = %d, name = "%s". 再调用 kernel_execve，必须保留。
+
+8) 与其他成员的边界：exception_handler 中的 ebreak 分支只前进 epc，并不负责“内核线程发起 execve”，所以 kernel_execve 必须自己把执行流送进 trap 返回路径，不能依赖 ebreak + a7 约定。do_fork 由成员 C 负责，其最终版本会用 set_links 维护亲属关系；do_exit 由功能模块四提供，签名见 proc.h。
+
+9) 测试钩子：tools/inject.py 会在 proc_init 末尾与 init_main 函数体开头插入 test_lab5_* 调用，因此函数名 proc_init / init_main 及其“函数体以 { 开头”的形式不得改变；init_main 开头会执行 do_wait(-1, NULL)，此时 initproc 还没有孩子，期望返回 -E_BAD_PROC。
+
+10) 评分期望输出：kernel_execve: pid = 2, name = "<prog>".（user_main 的 pid 必须是 2）、all user-mode processes have quit.、init check memory pass.。
+
+[GUARANTEE]
+必须实现或修改的主要接口：
+```c
+static struct proc_struct *alloc_proc(void);   // 更新：显式初始化 lab5 新增字段
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);   // 复核/更新
+static int init_main(void *arg);                // 替换 lab4 简单版本
+static int user_main(void *arg);
+static int kernel_execve(const char *name, unsigned char *binary, size_t size);
+int do_wait(int pid, int *code_store);
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
+static int load_icode(unsigned char *binary, size_t size);
+```
+你可以根据需要添加：
+- 辅助函数（建议设为 static）
+- 内部使用的宏定义
+- 模块内部的静态变量
+签名必须与 proc.h 中的声明一致；不得新增对外可见的全局符号。
+
+[SPECIFICATION]
+## alloc_proc
+**Pre-Condition**: 内核堆已可用。
+**Post-Condition**: 返回的 PCB 处于“刚创建、未调度”状态：状态为 UNINIT，pid 为无效值，使用内核页表，没有地址空间、没有 trapframe、没有等待状态，没有父子/兄弟关系。
+  **Case 1**: 内存不足 → 返回 NULL。
+**Requirements**: 所有字段都必须有确定初值，不能留下堆上的随机内容。
+
+## kernel_thread
+**Pre-Condition**: fn 为内核函数，arg 为其参数。
+**Post-Condition**: 创建的内核线程第一次被调度后在内核态运行 fn(arg)，fn 返回后线程以其返回值退出；创建失败时返回负错误码，成功返回新线程 pid。
+**Requirements**: 新线程首次返回时必须留在内核态且打开中断，但在恢复寄存器的过程中不能被打断；内核线程没有自己的用户地址空间。
+
+## init_main
+**Pre-Condition**: 作为 initproc 运行，系统中只有 idleproc 和自己。
+**Post-Condition**: 所有用户进程（含被过继的孤儿）都已被回收；系统中只剩 idleproc 和 initproc；空闲物理页数和内核堆分配量与开始时一致；依次打印 all user-mode processes have quit. 和 init check memory pass.。
+  **Case 1**: 创建 user_main 失败 → panic。
+  **Case 2**: 仍有子进程未结束 → 持续等待并让出 CPU，不得提前打印收尾信息。
+  **Case 3**: 所有子进程回收完毕后若亲属关系、进程计数、进程链表或内存统计不符 → 断言失败。
+**Requirements**: 开始统计内存的时刻必须早于创建 user_main。
+
+## user_main
+**Pre-Condition**: 作为 initproc 的子线程运行，没有用户地址空间。
+**Post-Condition**: 成功时不再返回（已变成用户进程）。
+  **Case 1**: 构建时指定了测试程序 → 执行该程序。
+  **Case 2**: 未指定 → 执行默认程序 exit。
+  **Case 3**: 执行失败返回 → panic。
+
+## kernel_execve
+**Pre-Condition**: 在内核线程上下文中调用；binary/size 指向内核镜像中的 ELF 映像。
+**Post-Condition**: 成功时不返回，控制权经 trap 返回路径落到用户程序入口；失败时返回 do_execve 的错误码，进程状态不变。
+**Requirements**: 必须真正进入 trap 返回路径，只调用 do_execve 不够；在进入返回路径前必须关闭中断，防止返回路径中途被中断导致内核/用户态陷入来源被误判；不得依赖 exception_handler 的特殊处理。
+
+## do_wait
+**Pre-Condition**: current 为任意进程；pid > 0 表示等待特定子进程，pid 为 0 或 -1 表示等待任意子进程。
+**Post-Condition**: 成功回收一个僵尸子进程后返回 0，并把它从哈希表、进程链表、亲属关系中摘除，释放其内核栈和 PCB；若 code_store 非空则写入其退出码。
+  **Case 1**: code_store 非空但不是当前进程可写的合法用户地址 → 返回 -E_INVAL，不做任何修改，不得 panic。
+  **Case 2**: 没有符合条件的子进程（含 pid 不存在或不是自己的孩子）→ 返回 -E_BAD_PROC。
+  **Case 3**: 有符合条件的孩子但都未结束 → 进入睡眠并标记等待子进程，被唤醒后重新检查；若被唤醒的原因是自己被杀，则不再等待而是退出。
+  **Case 4**: 找到僵尸子进程是 idleproc 或 initproc → panic。
+**Requirements**: 摘除亲属关系必须在关中断下完成；内核栈与 PCB 只能由父进程在此释放；睡眠状态与等待标记必须一起设置。
+
+## do_execve
+**Pre-Condition**: name/len 描述新程序名；binary/size 描述 ELF 映像；current 可以是内核线程（无 mm）或用户进程（有 mm）。
+**Post-Condition**: 成功返回 0：当前进程的旧地址空间已被回收，新程序已装入，进程名已更新为新程序名，trapframe 已指向新程序入口。
+  **Case 1**: name 不是合法内存（用户进程按其地址空间检查，内核线程按内核地址范围检查）→ -E_INVAL，旧映像保持不变。
+  **Case 2**: 调用者是用户进程且映像在用户内存中 → 映像必须先复制到内核缓冲区，且指针要先校验，因为旧地址空间即将销毁；校验失败 -E_INVAL，内存不足 -E_NO_MEM。
+  **Case 3**: 调用者有旧 mm → 先切回内核页表并刷新 TLB，再在引用计数归零时销毁旧 mm；旧 mm 被多个线程共享时只减引用。
+  **Case 4**: 装载失败（旧映像已销毁，无法恢复）→ 进程以该错误码退出，不再返回。
+**Requirements**: 先回收旧地址空间再装新程序；程序名必须在旧地址空间销毁之前复制到内核；回收后 pgdir 不得指向已释放的页表。
+
+## load_icode
+**Pre-Condition**: current 没有地址空间；binary/size 描述一个 ELF 映像。
+**Post-Condition**: 成功返回 0：current 拥有新建的 mm 和页表；每个 LOAD 段按其 ELF 权限映射并装入内容，段内超出文件的部分（BSS）为零；用户栈已映射在 USTACKTOP 之下，栈顶若干页已分配并清零；satp 已切到新页表且 TLB 已刷新；trapframe 被清零后设置为：用户栈指针=USTACKTOP，epc=ELF 入口，sstatus 的 SPP=0（返回用户态）、SPIE=1（返回后开中断）、SIE=0、SUM=1（内核可访问用户内存）。
+  **Case 1**: ELF 头无效（魔数不对、程序头表或段内容越出映像、入口不在用户空间、段文件长度大于内存长度）→ -E_INVAL_ELF。
+  **Case 2**: 内存不足、vma 冲突或越界 → 返回相应错误码。
+  **Case 3**: 任何失败路径 → 已建立的页表、物理页、vma、mm 全部释放，current 仍没有 mm。
+**Requirements**: 可写段必须同时具有可读权限（RISC-V 不允许只写）；页内未被文件内容覆盖的部分、BSS 和栈都必须清零，不能把旧页面残留内容暴露给用户；页表项预置 A/D 位；不能在尚未保证成功之前就修改 current 的 mm、pgdir 和 trapframe。
+````
+
+#### 实现迭代过程
+
+本模块共 1 轮主要迭代：把一份简略的提示词，改成带边界、带 Case 的四段式提示词。
+
+##### 第一次迭代：从粗提示词到带边界的四段式提示词
+
+初版提示词有这几类问题：
+
+`kernel_execve` 的边界没有写。 一句“调用 `do_execve` 并进入用户态”，AI 最容易照搬标准 ucore 的做法：`ebreak` + `a7 = 10`，再由 `exception_handler` 调用 `kernel_execve_ret`。但读 A 负责的 `trap.c` 后发现，当前 `CAUSE_BREAKPOINT` 分支只前进 `epc`，并不处理这个约定；照搬就必须同时改 A 的 `trap.c` 和 `trapentry.S`，既越界，也会让模块二依赖别人的实现。
+
+`load_icode` 的规格太粗。 “设置 trapframe”没有说清 `sp`、`epc`、`sstatus` 的 `SPP / SPIE / SIE / SUM` 各自该是什么，也没说 BSS、栈要清零、可写段必须同时可读（RISC-V 不允许只写）、失败路径要回滚。这些遗漏分别对应：`sret` 回不到用户态、内核读写用户内存出错、旧页面内容泄漏给用户、失败后内存泄漏。
+
+结构性约束缺失。没写 `KERNEL_EXECVE` 宏必须在 `user_main` 之前、`kernel_execve` 与 `user_main` 必须在 `init_main` 之前（C 语言要求先定义后使用）；没写 `tools/inject.py` 会在 `init_main` 开头注入测试调用、`do_wait(-1, NULL)` 此时必须返回 `-E_BAD_PROC`；没写不能改 `do_fork`、`syscall.c`、`trap.c`。
+
+
+运行验证时又暴露了两个第一版没覆盖的依赖：
+
+`make qemu` 报 `assertion failed: nr_process == 2`：`do_fork` 还是 lab4 版本，没有 `set_links`，`user_main` 没挂到 `initproc->cptr` 下，`do_wait` 看不到孩子。
+
+`testbss` 报 `nr_free_pages_store == nr_free_pages()`：`testbss` 的 4MB BSS 跨 3 个二级页表，`pmm.c` 里 `exit_range` 只看当前 vma 范围就提前释放了共用的页目录页，其余页表页泄漏。
+
+**问题解决策略：**
+
+补边界。`[RELY]` 增加 trap 机制的事实（`RESTORE_ALL` 靠 `SPP` 决定是否写 `sscratch`、`forkrets` 的作用、trapframe 位于内核栈最高处）和“A 的 `ebreak` 分支不处理 execve”；`[PROMPT]` 明确不得修改 `do_fork`、`syscall.c`、`trap.c`、`trapentry.S`；`[SPECIFICATION]` 中 `kernel_execve` 的 Requirements 写成“必须真正进入 trap 返回路径、进入前必须关中断、不得依赖 `exception_handler` 的特殊处理”。最终实现因此选用 `forkrets(current->tf)`。
+
+把规格拆成 Pre/Post/Case。 `load_icode` 的 Post 逐项列出 trapframe 各字段和各位；Case 区分“ELF 头无效”“内存不足或 vma 冲突”“任意失败路径的回滚”；Requirements 补上权限位、清零、A/D 位和“成功前不得修改 `current`”。`do_wait`、`do_execve` 同样按 Case 拆开。
+
+补结构与测试约束。`[PROMPT]` 写入定义顺序；`[RELY]` 写入注入钩子的位置和 `do_wait(-1, NULL)` 的期望，以及评分要求的输出行。
+
+把运行时发现的依赖写回提示词。 `[RELY]` 说明 `do_fork` 由 C 负责且需 `set_links`，并说明 `exit_range` 已修为“页目录页 512 项全无效才释放”；验收一句话里注明哪些用例要等 C 合入才能通过。
+
+验证情况： 最终版在 `hello`、`yield`、`faultread`、`divzero`、`badsegment`、`softint` 上均打印 `kernel_execve: pid = 2, name = "…".` 并以 `all user-mode processes have quit.` 与 `init check memory pass.` 收尾；`testbss` 在 `exit_range` 修正后应同样通过。依赖 `fork` 的用例（`exit`、`forktest`、`spin`、`waitkill`、`badarg`）需等成员 C 的 `copy_mm`、`dup_mmap`、`copy_range` 合入后验证。
+
+### 功能模块四：其余系统调用功能
+
+**负责人：2411433-李烁菲**
+
+#### 模块功能描述
+
+**需要实现/修改的函数（均在 `kern/process/proc.c`）**
+
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+
+这一模块把用户态系统调用中最常见的三类进程控制动作落到内核：进程退出、主动让出 CPU、终止指定进程，它们与模块二里的 `do_wait`、调度器共同构成进程状态机的闭环。
+
+**功能说明**
+
+1. `do_exit`：`idleproc` / `initproc` 不允许退出（`panic`）；先把页表切回 `boot_pgdir_pa` 并刷新 TLB，再在 `mm_count` 归零时依次 `exit_mmap`、`put_pgdir`、`mm_destroy`（mm 被多个线程共享时只减引用），并把 `current->mm` 置空、`current->pgdir` 指回内核页表；随后在关中断下完成“置 `PROC_ZOMBIE` 与 `exit_code`、若父进程在 `WT_CHILD` 则唤醒、把自己所有孩子过继给 `initproc`（已是僵尸的孩子要唤醒 `initproc`）”；最后 `schedule()`。内核栈和 PCB 不在这里释放，留给父进程的 `do_wait`。
+
+2. `do_yield`：只置 `need_resched = 1` 并返回 0，真正的切换发生在返回用户态之前的 `trap()` 里，避免在系统调用中途切栈。
+
+3. `do_kill`：`pid` 不存在、为 0 或负数、或目标是 `idleproc` / `initproc` 返回 `-E_INVAL`；目标已带 `PF_EXITING` 返回 `-E_KILLED`；否则在关中断下置 `PF_EXITING`，并且仅当目标正在睡眠且睡眠可被打断（`wait_state & WT_INTERRUPTED`）时才唤醒它，使它有机会检查退出标志；被杀进程在下次返回用户态之前由 `trap()` 自行 `do_exit(-E_KILLED)`。
+
+#### 最终提示词
+
+````markdown
+[PROMPT]
+**任务**：修改文件 kern/process/proc.c，实现“其余系统调用”功能模块：do_exit（进程退出与资源回收）、do_yield（主动让出 CPU）、do_kill（请求终止指定进程）。三者合起来构成用户进程生命周期中“结束、让出、终止”这条控制线，并与 do_wait、调度器共同闭合进程状态机。位置在 “//lab5 function4” 标记之后；其中 do_yield / do_kill 已有成员 A 写的占位版本，请就地复核并改成符合下面规格的版本。
+
+**操作要求**：你必须在项目中修改实际文件，而不是仅展示代码。保留现有代码，只改动 do_yield / do_kill 的函数体并在其后新增 do_exit；不要修改 do_fork、do_wait、load_icode 等其他函数；不要修改 syscall.c / trap.c；允许新增 static 辅助函数。文件使用 CRLF 换行，保持原有代码风格。
+
+**输出要求**：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程真实代码为准，不要引入无关功能。完成后用 gcc -fsyntax-only 或 make 确认可以编译。
+
+[RELY]
+1) 进程结构与状态：struct proc_struct { state; pid; need_resched; parent; mm; pgdir（物理地址）; flags; exit_code; wait_state; cptr, yptr, optr; list_link; hash_link; }；状态 PROC_RUNNABLE / SLEEPING / ZOMBIE；PF_EXITING；WT_CHILD、WT_INTERRUPTED（WT_CHILD 已包含 WT_INTERRUPTED 位）。cptr 指向最年轻的孩子，optr 指向更年长的兄弟，yptr 指向更年轻的兄弟。
+2) 全局量与查找：current、idleproc、initproc；struct proc_struct *find_proc(int pid)（pid 必须在 (0, MAX_PID) 内，否则返回 NULL）。
+3) 调度：void schedule(void)（清除 current 的 need_resched，选下一个 RUNNABLE 进程，找不到则回到 idleproc；ZOMBIE 不会被选中）；void wakeup_proc(struct proc_struct *)（对 ZOMBIE 会断言失败；对非 RUNNABLE 进程置为 RUNNABLE 并清零 wait_state；对已是 RUNNABLE 的进程只告警）。
+4) 临界区：local_intr_save(flag) / local_intr_restore(flag)，可嵌套。
+5) 地址空间回收：struct mm_struct *current->mm；mm_count_dec(mm)（返回递减后的值）；exit_mmap(mm)（要求 mm_count==0，释放所有用户页和页表页；内部 exit_range 已修正为整页目录页 512 项全无效才释放）；put_pgdir(mm)（本文件 static，释放页目录页）；mm_destroy(mm)（要求 mm_count==0，释放 vma 和 mm 结构）；lsatp(pa) 切换页表；flush_tlb()；boot_pgdir_pa（内核页表物理地址）。
+6) 与其他代码的耦合：trap() 在返回用户态之前检查 current->flags 的 PF_EXITING，若置位则调用 do_exit(-E_KILLED)；若 need_resched 置位则调用 schedule()。do_wait（模块二）通过睡眠 + wait_state == WT_CHILD 等待子进程，并只回收 ZOMBIE 状态的孩子；回收时释放孩子的内核栈和 PCB，所以 do_exit 绝不能释放它们。
+7) 错误码：E_INVAL、E_KILLED。
+8) 调用方：sys_exit→do_exit(error_code)；sys_yield→do_yield()；sys_kill→do_kill(pid)。测试断言：do_yield() 返回 0 且 current->need_resched 为真；do_kill(-1) 返回 -E_INVAL；spin 用例要求 do_kill 返回 0 且被杀的用户进程自旋时能被终止。
+
+[GUARANTEE]
+必须实现或修改的主要接口：
+```c
+int do_exit(int error_code);
+int do_yield(void);
+int do_kill(int pid);
+```
+你可以根据需要添加：
+- 辅助函数（建议设为 static）
+- 内部使用的宏定义
+签名必须与 proc.h 一致。
+
+[SPECIFICATION]
+## do_exit
+**Pre-Condition**: current 为一个正在运行的进程。
+**Post-Condition**: 函数不返回。current 的用户地址空间已被释放（若有），状态为 ZOMBIE 且 exit_code 为 error_code；父进程若正在等待子进程则已被唤醒；current 原有的所有孩子都已过继给 initproc，其中已是 ZOMBIE 的孩子会使正在等待的 initproc 被唤醒；最后已经让出 CPU。
+  **Case 1**: current 是 idleproc 或 initproc → panic，不允许它们退出。
+  **Case 2**: current 没有 mm（内核线程）→ 跳过地址空间回收，其余流程不变。
+  **Case 3**: current 的 mm 仍被其他线程共享 → 只减引用计数，不销毁。
+  **Case 4**: current 的 mm 引用归零 → 先把页表切回内核页表并刷新 TLB，再依次释放用户页与页表页、页目录页和 mm 结构；回收后进程不得留下指向已释放页表的 pgdir 和 mm。
+**Requirements**: 地址空间必须在变成僵尸之前回收完成；状态变化、通知父进程、过继孩子必须作为一个整体在关中断下完成，不能留下“已是僵尸但父进程未被通知”的半更新状态；进程自己的内核栈和 PCB 不能在这里释放；函数末尾的调度调用之后不应该再被执行到（用 panic 兜底）。
+
+## do_yield
+**Pre-Condition**: current 为有效进程。
+**Post-Condition**: current 被标记为需要重新调度，返回 0；本函数内部不发生进程切换。
+**Requirements**: 真正的切换由返回用户态之前的 trap() 触发，不要在这里直接调度。
+
+## do_kill
+**Pre-Condition**: pid 为任意整数。
+**Post-Condition**: 目标进程被标记为“正在退出”；它会在下一次要回到用户态之前自行完成退出流程；本函数不直接让它退出。
+  **Case 1**: pid 不存在（含 0、负数）或目标是 idleproc / initproc → 返回 -E_INVAL，不做任何修改。
+  **Case 2**: 目标已经处于“正在退出”状态 → 返回 -E_KILLED，不重复处理。
+  **Case 3**: 目标正在睡眠且其睡眠可被打断 → 标记后必须立即唤醒它，否则它永远没有机会检查退出标记；唤醒前后等待状态必须一致。
+  **Case 4**: 其他情况（目标正在运行或就绪）→ 只打标记，返回 0。
+**Requirements**: 检查标志、设置标志与唤醒睡眠目标必须在同一临界区内完成；目标是 current 自己时同样只打标记（由返回用户态前的检查来执行退出）。
+
+验收：make 编译通过；[Test Process Control] PASS；exit / spin / forktest 用例中不出现“僵尸无人回收”“父进程永久睡眠”；最终 init check memory pass.（说明页面没有泄漏）。
+````
+
+#### 实现迭代过程
+
+本模块共 1 轮主要迭代
+
+##### 第一次迭代：补全时序、临界区和与相邻模块的约定
+
+初版提示词没有说明“先后顺序”和“和谁配合”，有这些问题：
+
+没说 `do_yield` / `do_kill` 已有占位版本。成员 A 为了让整棵树能链接，已经在 `proc.c` 里写了这两个函数。第一版只说“实现”，AI 要么重复定义导致链接错误，要么不敢改而直接沿用占位代码。
+
+`do_exit` 只有流程，没有时序与归属。
+  没写“必须先切回内核页表再释放旧页表”，否则释放的是正在使用的页表。
+  
+  没写“状态变化、通知父进程、过继孩子必须在关中断下整体完成”，否则可能留下“已是僵尸但父进程没被通知”的半更新状态。
+  
+  没写“内核栈和 PCB 由父进程在 `do_wait` 里释放”。AI 很容易在 `do_exit` 里顺手 `put_kstack` / `kfree(current)`，造成自己还在用却已被释放的 use-after-free，同时与 `do_wait` 的释放重复。
+  
+  没写 mm 可能被共享，只能在引用归零时销毁。
+
+`do_kill` 的 Case 不全。没写目标已在退出时该返回什么、`idleproc` / `initproc` 不可杀、只有“可被打断的睡眠”才唤醒。A 的占位版本因此对任何睡眠目标都无条件唤醒、对重复 kill 也返回 0、没有放在临界区里。
+
+没有给出与相邻模块的契约。`trap()` 在返回用户态前检查 `PF_EXITING`、`do_wait` 只回收 `ZOMBIE`、`wakeup_proc` 对 `ZOMBIE` 会断言失败并会清零 `wait_state`，这些在第一版里都没有出现，AI 无从判断“唤醒父进程”该写成什么条件。
+
+回收细节不完整。`testbss` 暴露了 `exit_mmap` 内部 `exit_range` 的页表泄漏，说明 `do_exit` 依赖的回收函数本身也需要在提示词里交代前提。
+
+**问题解决策略：**
+
+`[PROMPT]` / `[GUARANTEE]`：明确“`do_yield` / `do_kill` 已有成员 A 的占位版本，就地复核并改写，不要重复定义”，并限定不得改动 `do_wait`、`do_fork`、`syscall.c`、`trap.c`。
+
+`[RELY]` 补契约：写入 `trap()` 对 `PF_EXITING` 的检查、`do_wait` 只回收 `ZOMBIE` 且负责释放内核栈和 PCB、`wakeup_proc` 的断言与清零语义、`WT_CHILD` 已包含 `WT_INTERRUPTED` 位、`find_proc` 的 pid 范围，以及 `exit_range` 已修正的事实。
+
+`[SPECIFICATION]` 拆 Case 并写 Requirements：
+
+`do_exit` 拆成“idle/init 退出”“无 mm”“mm 共享”“mm 引用归零”四个 Case；Requirements 写明“先回收地址空间再变僵尸”“状态切换、通知、过继整体在关中断下完成”“不得释放自己的内核栈和 PCB”“`schedule()` 之后用 `panic` 兜底”。
+
+`do_kill` 拆成“pid 非法或目标是 idle/init”“目标已在退出”“目标睡眠且可打断”“其他”四个 Case；Requirements 写明检查、置位、唤醒在同一临界区内。
+
+`do_yield` 的 Requirements 写明“不在这里直接调度”。
+
+验收写进提示词：`[Test Process Control]` 中 `do_yield` 返回 0 且 `need_resched` 为真、`do_kill(-1)` 返回 `-E_INVAL`；`exit` / `spin` / `forktest` 里不出现僵尸无人回收或父进程永久睡眠。
+
+验证情况：`hello`、`yield` 走 `sys_exit` → `do_exit` → 僵尸态唤醒 `init_main` → `do_wait` 回收，最后 `init check memory pass.` 说明页面和进程计数都复原；`faultread` 走“用户态异常 → `do_exit(-E_KILLED)`”这条异常路径同样被正确回收。`do_kill` 的睡眠唤醒路径需要 `spin` / `waitkill`（依赖 `fork`），待成员 C 合入后验证。
+
+
+
+
+
 ### Challenge 题目 1：说明该用户程序是何时被预先加载到内存中的？与我们常用操作系统的加载有何区别，原因是什么？
 
 **负责人：2410699-张欣妍**
@@ -543,29 +851,56 @@ Lab5 的重点是特权级切换、系统调用和进程复制，此时还没有
 2. **注入测试（临时 stub 环境）**：`[Test Process Create] PASS`、`[Test Syscall] PASS`；`test_lab5_process_control` 在第 57 行 `do_wait` 断言处失败，证明其前面的 `do_yield`、`do_kill` 断言均已通过。原始串口输出已在“功能模块一 → 验证结果”引用。
 3. **`trapentry.S` 核对**：5 场景表全部成立，未修改该文件。
 
-### 5.2 待完成（依赖 B/C）
 
-| 测试项 | 命令 | 预期 |
-| --- | --- | --- |
-| 第一个用户程序 | `make build-hello && make qemu` | `Hello world!!.` / `I am process 2.` / `hello pass.` |
-| `ecall` 观测 | 第 6 节双重 gdb | 6.4 表与截图 |
-| `fork/wait/exit` | `make build-exit && make qemu` | `exit pass.` / `waitpid ... ok.` |
-| 用户态异常 | `make build-faultread && make qemu` | 无 `user panic at` |
-| 页表打印 | `make build-pgdir && make qemu` | `print_pgdir` 输出 + `pgdir pass.` |
-| 全量评分 | `make grade` | 13 个程序，`Total Score: 135/135`（3×10 + 7×10 + 2×10 + 15） |
+### 5.2 测试执行与结果 
 
-**截图清单（待补，放入 `report/images/`）**
+本小组完成了各模块的联合调试。测试项执行结果如下：
 
-| 文件名 | 内容 | 状态 |
-| --- | --- | --- |
-| `lab5_a_test_syscall.png` | 串口 `[Test Syscall] PASS`（stub 自测） | 待补 |
-| `lab5_a_qemu_hello.png` | `hello` 运行输出 | 待补 |
-| `lab5_a_faultread.png` | `faultread` 被终止、无 `user panic at` | 待补 |
-| `lab5_a_pgdir.png` | `pgdir` 程序与 `print_pgdir` 输出 | 待补 |
-| `lab5_a_grade.png` | `make grade` 全绿 + 总分 | 待补 |
-| `lab5_a_gdb_ecall.png` | ucore gdb 停在 `ecall` 前 | 待补 |
-| `lab5_a_gdb_qemu_ecall.png` | QEMU gdb 命中 `helper_ecall`/`riscv_cpu_do_internrupt` | 待补 |
-| `lab5_a_gdb_qemu_sret.png` | QEMU gdb 命中 `helper_sret` | 待补 |
+| 测试项 | 执行命令 | 预期结果 (关键输出) | 实际运行结果 |
+| --- | --- | --- | --- |
+| 第一个用户程序 | `make build-hello` | `Hello world!!` / `hello pass.` | 已通过 |
+| 进程切换 | `make build-yield` | `yield pass.` | 已通过 |
+| 除零异常 | `make build-divzero` | `user panic at user/divzero.c:9` | 已通过  |
+| 段错误异常 | `make build-badsegment` | `user panic at user/badsegment.c:10` | 已通过 |
+| 缺页异常 | `make build-faultread` | `trapframe` 打印 | 已通过 |
+| BSS 内存泄漏 | `make build-testbss` | `init check memory pass.` | 已通过 (已修补) |
+
+### 5.3 关键测试截图展示
+
+**1. 基础程序测试：**
+![hello 测试](images/qemu_hello1.png)
+![hello 测试](images/qemu_hello2.png)
+
+说明：运行 `hello` 测试，正确输出结果
+
+**2. 进程调度测试：**
+![yield 测试](images/qemu_yield1.png)
+![yield 测试](images/qemu_yield2.png)
+
+运行 `yield` 测试，验证进程切换机制
+
+**3. 异常处理测试：**
+![divzero 异常](images/qemu_divzero.png)
+
+![badsegment 异常](images/qemu_badsegment.png)
+
+![faultread 异常](images/qemu_faultread1.png)
+
+![faultread 异常](images/qemu_faultread2.png)
+
+各异常测试均成功捕获并触发了用户态 panic，符合预期
+
+**4. 内存管理修复验证：**
+
+![testbss 测试](images/qemu_testbss1.png)
+
+![testbss 测试](images/qemu_testbss2.png)
+
+修复内存泄漏后，`testbss` 成功执行并通过 `init check memory pass` 检查
+
+**5. 其他测试：**
+
+![softint 测试](images/qemu_softint.png)
 
 ## 六、实验总结与收获
 
@@ -598,5 +933,11 @@ Lab5 的重点是特权级切换、系统调用和进程复制，此时还没有
 
 此外，本次实验过程中还体会到：规格要写到"可验证"的程度。比如“用户态缺页要杀进程”如果只写“处理用户态异常”，AI 可能只打印现场就返回，现象是同一条指令无限 fault；写成“`print_trapframe` 后 `do_exit(-E_KILLED)`，不得返回，验收标准是 `faultread` 输出无 `user panic at`”，就把行为和测试对上了。再比如“断点不能杀进程”这条，是我在准备 gdb 任务时才意识到——如果按“用户态异常一律杀进程”实现，gdb 在用户程序里下的第一个断点就会把进程杀掉，整个分支任务做不了。这类跨任务的隐含约束，是提示词里最值得写、也最容易被忽略的部分。
 
+**成员 B（李烁菲2411433）：**
 
+在处理 testbss 测试用例导致的物理内存泄漏问题时，我遇到了深层的页表释放逻辑漏洞。通过将错误的断言信息和 proc.c 的核心代码段输入给 AI，AI 帮助我迅速定位到了 exit_range 函数中对目录页（Page Directory Page）释放判断的逻辑缺失，并给出了“全面扫描 512 个页表项”的修复思路，这比我自己查阅文档效率高出许多。
+
+在实验初期，由于本地环境（Windows/WSL）与实验框架（Linux）在换行符格式上的差异，导致 patch 指令多次失败。通过与 AI 交流，我快速排查出这是 CRLF 与 LF 格式不一致导致的，并采用了 AI 推荐的手动修改与重新编译方案，从而绕过了环境配置壁垒。
+
+面对复杂的内核输出日志（如 kernel panic 的堆栈信息），AI 不仅解释了哪些 Panic 是正常的收尾逻辑，还协助我将枯燥的运行结果整理成了逻辑清晰的 Markdown 表格和测试说明，使实验报告的“测试与验证”部分更加专业。
 
