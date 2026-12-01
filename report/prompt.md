@@ -139,7 +139,7 @@ Cases: do_kill(-1) 必须返回 -E_INVAL（test_lab5_process_control 断言）�
 [GUARANTEE]
 
 必须实现或修改的主要接口：
-```c
+
 static struct proc_struct *alloc_proc(void);   // 更新：显式初始化 lab5 新增字段
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);   // 复核/更新
 static int init_main(void *arg);                // 替换 lab4 简单版本
@@ -148,7 +148,7 @@ static int kernel_execve(const char *name, unsigned char *binary, size_t size);
 int do_wait(int pid, int *code_store);
 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
 static int load_icode(unsigned char *binary, size_t size);
-```
+
 
 你可以根据需要添加：
 - 辅助函数（建议设为 static）
@@ -247,12 +247,12 @@ Requirements: 可写段必须同时具有可读权限（RISC-V 不允许只写�
 8) 调用方：sys_exit→do_exit(error_code)；sys_yield→do_yield()；sys_kill→do_kill(pid)。测试断言：do_yield() 返回 0 且 current->need_resched 为真；do_kill(-1) 返回 -E_INVAL；spin 用例要求 do_kill 返回 0 且被杀的用户进程自旋时能被终止。
 
 [GUARANTEE]
+
 必须实现或修改的主要接口：
-```c
+
 int do_exit(int error_code);
 int do_yield(void);
 int do_kill(int pid);
-```
 
 你可以根据需要添加：
     辅助函数（建议设为 static）

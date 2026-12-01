@@ -554,7 +554,7 @@ static int load_icode(unsigned char *binary, size_t size);
 [GUARANTEE]
 
 必须实现或修改的主要接口：
-```c
+
 static struct proc_struct *alloc_proc(void);   // 更新：显式初始化 lab5 新增字段
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags);   // 复核/更新
 static int init_main(void *arg);                // 替换 lab4 简单版本
@@ -563,7 +563,7 @@ static int kernel_execve(const char *name, unsigned char *binary, size_t size);
 int do_wait(int pid, int *code_store);
 int do_execve(const char *name, size_t len, unsigned char *binary, size_t size);
 static int load_icode(unsigned char *binary, size_t size);
-```
+
 
 你可以根据需要添加：
 - 辅助函数（建议设为 static）
@@ -718,11 +718,11 @@ int do_kill(int pid);
 
 [GUARANTEE]
 必须实现或修改的主要接口：
-```c
+
 int do_exit(int error_code);
 int do_yield(void);
 int do_kill(int pid);
-```
+
 
 你可以根据需要添加：
     辅助函数（建议设为 static）
