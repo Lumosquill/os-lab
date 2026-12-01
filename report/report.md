@@ -882,18 +882,21 @@ Lab5 的重点是特权级切换、系统调用和进程复制，此时还没有
 ### 5.3 关键测试截图展示
 
 **1. 基础程序测试：**
+
 ![hello 测试](images/qemu_hello1.png)
 ![hello 测试](images/qemu_hello2.png)
 
 说明：运行 `hello` 测试，正确输出结果
 
 **2. 进程调度测试：**
+
 ![yield 测试](images/qemu_yield1.png)
 ![yield 测试](images/qemu_yield2.png)
 
 运行 `yield` 测试，验证进程切换机制
 
 **3. 异常处理测试：**
+
 ![divzero 异常](images/qemu_divzero.png)
 
 ![badsegment 异常](images/qemu_badsegment.png)
