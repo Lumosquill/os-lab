@@ -135,12 +135,13 @@ alloc_proc(void)
         proc->state = PROC_UNINIT;                   // 已创建，还没有进入调度
         proc->pid = -1;                              // pid 还没分配
         proc->pgdir = boot_pgdir_pa;                 // 内核线程共用内核页表，这里必须是物理地址
+        //lab5 function2 2411433 update alloc_proc：显式初始化 lab5 新增的字段
+        // （memset 已经清零，这里写出来是为了让“新进程没有等待状态、没有任何亲属”一目了然）
+        proc->wait_state = 0;                        // 不在等待任何事件
+        proc->cptr = proc->yptr = proc->optr = NULL; // 还没有子进程、也没有兄弟进程
     }
     return proc;
 }
-// lab5 要补的字段 wait_state、cptr、yptr、optr 已被上面的 memset 清零；
-// 若想显式写出来，在这里补充。
-//lab5 function2 YOUR CODE update alloc_proc
 
 
 // set_proc_name - set the name of proc
@@ -297,7 +298,13 @@ int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
     return do_fork(clone_flags | CLONE_VM, 0, &tf);
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
+//lab5 function2 2411433 update kernel_thread
+// lab5 对 kernel_thread 的要求与 lab4 相同，无需改动函数体，只需确认三件事：
+//   1) tf.status 带 SPP=1，sret 后留在内核态运行 fn；SPIE=1，sret 后打开中断，
+//      这样内核线程之后（作为 user_main）被时钟中断打断后仍可被正常调度；
+//   2) tf.status 中 SIE=0，恢复寄存器的过程中不会被打断；
+//   3) clone_flags 带上 CLONE_VM：内核线程没有用户地址空间（current->mm == NULL），
+//      do_fork 里的 copy_mm 对它不复制、也不共享任何 mm。
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -371,8 +378,341 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
 
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2411433
+// load_icode - 把内存中的 ELF 映像装入当前进程，使其成为一个全新的用户进程映像：
+//   建立新的 mm 和页表 -> 装入各 LOAD 段并清零 BSS -> 建立用户栈 -> 切换到新页表 -> 改写 trapframe
+// 调用时 current->mm 必须为空（do_execve 已经回收了旧地址空间）。
+// 返回 0 表示成功；失败时本函数自己清理已建立的 mm，返回负的错误码，current 保持 mm == NULL。
+static int
+load_icode(unsigned char *binary, size_t size)
+{
+    if (current->mm != NULL)
+    {
+        panic("load_icode: current->mm must be empty.\n");
+    }
 
+    // ---- 先校验 ELF 头，通过之后才开始分配资源，这样校验失败时无需清理 ----
+    struct elfhdr *elf = (struct elfhdr *)binary;
+    if (binary == NULL || size < sizeof(struct elfhdr) || elf->e_magic != ELF_MAGIC)
+    {
+        return -E_INVAL_ELF;
+    }
+    // program header 表必须完整落在映像之内（写成除法是为了避免乘法溢出）
+    if (elf->e_phoff > size || (size - elf->e_phoff) / sizeof(struct proghdr) < elf->e_phnum)
+    {
+        return -E_INVAL_ELF;
+    }
+    // 入口地址必须在用户地址空间内，否则 sret 之后第一条指令就会出错
+    if (!USER_ACCESS(elf->e_entry, elf->e_entry + 1))
+    {
+        return -E_INVAL_ELF;
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+
+    //(1) 创建新的 mm
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    //(2) 创建新的页目录表：setup_pgdir 会把内核页表项复制进来，用户态陷入内核后仍能访问内核
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    //(3) 逐个处理 LOAD 段：建立 vma、分配物理页、拷贝文件内容、清零 BSS
+    struct proghdr *ph = (struct proghdr *)(binary + elf->e_phoff);
+    struct proghdr *ph_end = ph + elf->e_phnum;
+    for (; ph < ph_end; ph++)
+    {
+        if (ph->p_type != ELF_PT_LOAD)
+        {
+            continue;
+        }
+        if (ph->p_filesz > ph->p_memsz)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        // 段在文件中的内容必须完整落在映像之内
+        if (ph->p_offset > size || ph->p_filesz > size - ph->p_offset)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph->p_memsz == 0)
+        {
+            continue;
+        }
+
+        // ELF 段权限 -> vma 权限 + 页表项权限
+        // 注意 RISC-V 上 W 位必须和 R 位一起出现（只写不读是保留编码），所以可写段同时给 R。
+        // 同时预置 A/D 位：这样不依赖硬件是否自动更新 A/D，用户第一次访问不会再触发无谓的缺页。
+        uint32_t vm_flags = 0, perm = PTE_U | PTE_V | PTE_A | PTE_D;
+        if (ph->p_flags & ELF_PF_X)
+        {
+            vm_flags |= VM_EXEC;
+        }
+        if (ph->p_flags & ELF_PF_W)
+        {
+            vm_flags |= VM_WRITE;
+        }
+        if (ph->p_flags & ELF_PF_R)
+        {
+            vm_flags |= VM_READ;
+        }
+        if (vm_flags & VM_READ)
+        {
+            perm |= PTE_R;
+        }
+        if (vm_flags & VM_WRITE)
+        {
+            perm |= (PTE_W | PTE_R);
+        }
+        if (vm_flags & VM_EXEC)
+        {
+            perm |= PTE_X;
+        }
+
+        if ((ret = mm_map(mm, ph->p_va, ph->p_memsz, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+
+        // 按页处理 [ROUNDDOWN(va), va+memsz)：每页先整页清零（同时完成 BSS 清零，
+        // 也避免把旧页面里的残留内容泄漏给用户），再把与文件内容 [va, va+filesz) 重叠的部分拷进去。
+        // mm_map 保证了不同段不会共用同一页，所以不用担心互相覆盖。
+        uintptr_t va = ph->p_va;
+        uintptr_t file_end = va + ph->p_filesz;
+        uintptr_t mem_end = va + ph->p_memsz;
+        unsigned char *from = binary + ph->p_offset;
+        ret = -E_NO_MEM;
+        for (uintptr_t la = ROUNDDOWN(va, PGSIZE); la < mem_end; la += PGSIZE)
+        {
+            struct Page *page = pgdir_alloc_page(mm->pgdir, la, perm);
+            if (page == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            memset(page2kva(page), 0, PGSIZE);
+
+            uintptr_t copy_start = (la > va) ? la : va;
+            uintptr_t copy_end = (la + PGSIZE < file_end) ? (la + PGSIZE) : file_end;
+            if (copy_start < copy_end)
+            {
+                memcpy((unsigned char *)page2kva(page) + (copy_start - la),
+                       from + (copy_start - va), copy_end - copy_start);
+            }
+        }
+    }
+
+    //(4) 建立用户栈：vma 覆盖整个 USTACKSIZE，但只预先分配最高的 4 页
+    //    （本实验没有缺页时按需分配，栈顶这 16KB 足够测试程序使用）
+    {
+        uint32_t vm_flags = VM_READ | VM_WRITE | VM_STACK;
+        uint32_t stack_perm = PTE_U | PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+        if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+        ret = -E_NO_MEM;
+        for (int i = 1; i <= 4; i++)
+        {
+            struct Page *page = pgdir_alloc_page(mm->pgdir, USTACKTOP - i * PGSIZE, stack_perm);
+            if (page == NULL)
+            {
+                goto bad_cleanup_mmap;
+            }
+            memset(page2kva(page), 0, PGSIZE);
+        }
+    }
+
+    //(5) 从这里开始不会再失败：把 mm 挂到进程上，并切换到新页表
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(PADDR(mm->pgdir));
+    flush_tlb(); // 换页表后必须刷新 TLB，否则可能继续用到旧进程遗留的翻译
+
+    //(6) 改写 trapframe：让 sret 之后从用户程序入口、在用户栈顶、以用户态开始执行
+    struct trapframe *tf = current->tf;
+    uintptr_t sstatus = read_csr(sstatus);
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->gpr.sp = USTACKTOP;  // 用户栈指针
+    tf->epc = elf->e_entry;  // sret 之后跳到用户程序入口
+    // SPP=0：sret 之后回到用户态；SPIE=1：sret 之后打开中断，用户程序才能被时钟抢占；
+    // SIE=0：恢复寄存器的过程中不被打断；SUM=1：内核态可以访问用户内存（如 do_wait 写回退出码）
+    tf->status = (sstatus | SSTATUS_SPIE | SSTATUS_SUM) & ~(SSTATUS_SPP | SSTATUS_SIE);
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+    put_pgdir(mm);
+    mm_destroy(mm);
+    return ret;
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
+}
+
+// do_execve - 用新程序替换当前进程的映像（进程号、父子关系都不变）
+//   name/len : 新程序名（可能在用户内存里，必须先复制到内核栈上，因为旧地址空间马上要被销毁）
+//   binary/size : ELF 映像
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    struct mm_struct *mm = current->mm;
+
+    // 用户态传进来的指针不可信：mm == NULL（内核线程）时 user_mem_check 退化为检查内核地址范围
+    if (!user_mem_check(mm, (uintptr_t)name, len, 0))
+    {
+        return -E_INVAL;
+    }
+    if (len > PROC_NAME_LEN)
+    {
+        len = PROC_NAME_LEN;
+    }
+    char local_name[PROC_NAME_LEN + 1];
+    memset(local_name, 0, sizeof(local_name));
+    memcpy(local_name, name, len);
+
+    // 如果映像本身在用户内存里，它会随旧地址空间一起消失，所以要先拷到内核缓冲区。
+    // 内核线程的 binary 指向内核镜像中内嵌的用户程序，不需要这一步。
+    unsigned char *kbin = NULL;
+    if (mm != NULL)
+    {
+        if (!user_mem_check(mm, (uintptr_t)binary, size, 0))
+        {
+            return -E_INVAL;
+        }
+        if ((kbin = kmalloc(size)) == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        memcpy(kbin, binary, size);
+        binary = kbin;
+    }
+
+    // 先回收旧地址空间，再装新程序，避免旧映像残留
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa); // 先切回内核页表，才能安全地释放旧页表
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa; // 不能留下指向已释放页表的 pgdir
+    }
+
+    int ret = load_icode(binary, size);
+    if (kbin != NULL)
+    {
+        kfree(kbin);
+    }
+    if (ret != 0)
+    {
+        goto execve_exit;
+    }
+    set_proc_name(current, local_name);
+    return 0;
+
+execve_exit:
+    // 旧映像已经没有了，装载又失败，进程无处可回，只能退出
+    do_exit(ret);
+    panic("already exit: %d.\n", ret);
+}
+
+// do_wait - 等待子进程变成僵尸并回收它
+//   pid > 0          : 等待这个特定的子进程
+//   pid == 0 或 -1   : 等待任意一个子进程
+//   code_store 非 NULL : 把子进程的退出码写回这里（用户指针，必须检查）
+// 返回 0 成功；-E_INVAL 指针非法；-E_BAD_PROC 没有符合条件的子进程。
+int do_wait(int pid, int *code_store)
+{
+    struct mm_struct *mm = current->mm;
+    if (code_store != NULL)
+    {
+        if (!user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1))
+        {
+            return -E_INVAL;
+        }
+    }
+
+    struct proc_struct *proc;
+    bool intr_flag, haskid;
+repeat:
+    haskid = 0;
+    if (pid > 0)
+    {
+        // 只等一个特定的子进程；pid 存在但不是自己的孩子，同样视为没有
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    else if (pid == 0 || pid == -1)
+    {
+        // 等任意子进程：沿 cptr -> optr 遍历所有孩子
+        for (proc = current->cptr; proc != NULL; proc = proc->optr)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    if (haskid)
+    {
+        // 有孩子但都还没退出：睡眠，等 do_exit 里的 wakeup_proc 唤醒
+        local_intr_save(intr_flag);
+        {
+            current->state = PROC_SLEEPING;
+            current->wait_state = WT_CHILD;
+        }
+        local_intr_restore(intr_flag);
+        schedule();
+        // 被唤醒：可能是孩子退出了，也可能是自己被 do_kill 了
+        if (current->flags & PF_EXITING)
+        {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL)
+    {
+        *code_store = proc->exit_code;
+    }
+    // 把孩子从哈希表、进程链表、亲属关系中摘掉，必须作为整体完成
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+    // 内核栈和 PCB 只能由父进程来释放（孩子自己还在用它们跑 do_exit）
+    put_kstack(proc);
+    kfree(proc);
+    return 0;
+}
 
 // do_fork - 创建新线程：分配 PCB、内核栈，复制内存管理与 trapframe，登记并设为就绪
 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
@@ -426,24 +766,142 @@ bad_fork_cleanup_proc:
 }
 // lab5 注意：lab4 版本用 list_add + nr_process++，lab5 要换成 set_links（维护 cptr/yptr/optr），
 // 并保证 current->wait_state == 0。
-//lab5 function4 2410699（do_yield / do_kill；do_exit 由 B 接着写在这两个函数后面）
-int do_yield(void) {
+//lab5 function4 2410699（do_yield / do_kill 初版）；2411433 复核并补全 do_kill 的临界区，实现 do_exit
+
+// do_yield - 主动让出 CPU：只置位 need_resched，真正的切换发生在返回用户态之前的 trap() 里
+int do_yield(void)
+{
     current->need_resched = 1;
     return 0;
 }
 
-int do_kill(int pid) {
+// do_kill - 请求终止进程 pid：只做标记，不直接杀。
+//   被杀进程在“下一次要回到用户态”之前（trap() 末尾）发现 PF_EXITING，自己调用 do_exit；
+//   如果它正睡在 do_wait 里，必须唤醒它，否则永远没有机会检查这个标志。
+//   -E_INVAL : pid 不存在（含 0、负数），或目标是 idleproc / initproc
+//   -E_KILLED: 目标已经在退出途中
+int do_kill(int pid)
+{
     struct proc_struct *proc = find_proc(pid);
-    if (proc == NULL || proc == idleproc || proc == initproc) {
+    if (proc == NULL || proc == idleproc || proc == initproc)
+    {
         return -E_INVAL;
     }
-    proc->flags |= PF_EXITING;
-    if (proc->state == PROC_SLEEPING) {
-        wakeup_proc(proc);
+    int ret = 0;
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        if (proc->flags & PF_EXITING)
+        {
+            ret = -E_KILLED;
+        }
+        else
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED))
+            {
+                wakeup_proc(proc); // wait_state 在 wakeup_proc 里被清零
+            }
+        }
     }
-    return 0;
+    local_intr_restore(intr_flag);
+    return ret;
 }
 
+// do_exit - 当前进程退出：回收用户地址空间 -> 变成僵尸 -> 通知父进程 -> 把孩子过继给 initproc -> 调度
+//   不会返回。内核栈和 PCB 不能在这里释放（还在用），由父进程在 do_wait 里回收。
+int do_exit(int error_code)
+{
+    if (current == idleproc)
+    {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc)
+    {
+        panic("initproc exit.\n");
+    }
+
+    // 1) 释放用户地址空间。必须先切回内核页表，才能安全地释放当前正在使用的页表。
+    //    mm 可能被多个线程共享（mm_count > 1），只有最后一个使用者才真正销毁。
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+    }
+
+    // 2) 状态切换、通知父进程、过继孩子，作为一个整体在关中断下完成
+    bool intr_flag;
+    struct proc_struct *proc;
+    local_intr_save(intr_flag);
+    {
+        current->state = PROC_ZOMBIE;
+        current->exit_code = error_code;
+
+        // 父进程如果正睡在 do_wait 里，叫醒它来收尸
+        proc = current->parent;
+        if (proc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(proc);
+        }
+
+        // 自己的孩子全部过继给 initproc；已经是僵尸的孩子要通知 initproc 来回收
+        while (current->cptr != NULL)
+        {
+            proc = current->cptr;
+            current->cptr = proc->optr;
+
+            proc->yptr = NULL;
+            if ((proc->optr = initproc->cptr) != NULL)
+            {
+                initproc->cptr->yptr = proc;
+            }
+            proc->parent = initproc;
+            initproc->cptr = proc;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                if (initproc->wait_state == WT_CHILD)
+                {
+                    wakeup_proc(initproc);
+                }
+            }
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    // 3) 让出 CPU；僵尸态进程不会再被选中，所以不会回到这里
+    schedule();
+    panic("do_exit will not return!! %d.\n", current->pid);
+}
+
+//lab5 function2 2411433
+// kernel_execve - 在内核线程里“执行”一个内嵌的用户程序，并真正进入用户态
+//   do_execve 只是把地址空间和 trapframe 准备好了，CPU 还在内核里。
+//   这里再让执行流直接走进 trap 返回路径：把 sp 指向刚改写好的 trapframe，跳到 __trapret，
+//   RESTORE_ALL 恢复寄存器、把内核栈顶写进 sscratch，最后 sret 回到用户态（forkrets 做的就是这件事）。
+//   成功时不会返回；失败（do_execve 没有成功）时返回负的错误码。
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret != 0)
+    {
+        return ret;
+    }
+    // 关中断：RESTORE_ALL 会先设置 sscratch 再恢复 sstatus，这两步之间如果被打断，
+    // 异常入口会把“内核态陷入”误判为“用户态陷入”。sret 之后由 SPIE 重新打开中断。
+    intr_disable();
+    forkrets(current->tf);
+    return 0; // 不可达
+}
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
     cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
@@ -465,15 +923,51 @@ int do_kill(int pid) {
 
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
+// user_main - 过渡用的内核线程：本身不做业务，只负责把自己变成第一个用户进程。
+//   评分脚本通过 make build-xxx 传入 -DTEST=xxx，此时执行 xxx；否则默认执行 exit。
+static int
+user_main(void *arg)
+{
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main execve failed.\n");
+}
 
-// init_main - the second kernel thread used to create user_main kernel threads
-// （这是 lab4 的简单版本，lab5 要改成创建 user_main、等待用户进程并检查内存）
+// init_main - 第二个内核线程（initproc）：创建 user_main，等所有用户进程退出，再检查资源有没有泄漏
 static int
 init_main(void *arg)
 {
     cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
     cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+
+    // 记下起点：后面所有用户进程退出后，空闲页数和内核分配量必须回到这里
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("create user_main failed.\n");
+    }
+
+    // 回收所有子进程（含被过继来的孤儿）；do_wait 返回非 0 说明已经没有孩子了
+    while (do_wait(0, NULL) == 0)
+    {
+        schedule();
+    }
+
+    cprintf("all user-mode processes have quit.\n");
+    // 此时 initproc 不应再有任何亲属，系统里只剩 idleproc 和 initproc 两个进程
+    assert(initproc->cptr == NULL && initproc->yptr == NULL && initproc->optr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &(initproc->list_link));
+    assert(list_prev(&proc_list) == &(initproc->list_link));
+    assert(nr_free_pages_store == nr_free_pages());
+    assert(kernel_allocated_store == kallocated());
+    cprintf("init check memory pass.\n");
     return 0;
 }
 
@@ -516,4 +1010,4 @@ void proc_init(void)
     assert(initproc != NULL && initproc->pid == 1);
 }
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2411433（init_main / user_main / kernel_execve 见上方，需放在 proc_init 之前）

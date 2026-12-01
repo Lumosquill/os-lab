@@ -354,7 +354,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
         {
             pd0 = page2kva(pde2page(pde1));
             // try to free all page tables
-            free_pd0 = 1;
+            //free_pd0 = 1;
             do
             {
                 pde0 = pd0[PDX0(d0start)];
@@ -376,11 +376,23 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
                         pd0[PDX0(d0start)] = 0;
                     }
                 }
-                else
-                    free_pd0 = 0;
+                //else
+                //    free_pd0 = 0;
                 d0start += PTSIZE;
             } while (d0start != 0 && d0start < d1start + PDSIZE && d0start < end);
             // free level 0 page directory only when all pde0s in it are already invalid
+            // free level 0 page directory only when ALL 512 pde0s in it are invalid.
+            // (原写法只看本 vma 范围内的表项：同一个 pd0 下还有别的 vma 的页表时，
+            //  会把 pd0 提前释放，导致其余页表页泄漏；testbss 的大 BSS 会触发它)
+            free_pd0 = 1;
+            for (int i = 0; i < NPDEENTRY; i++)
+            {
+                if (pd0[i] & PTE_V)
+                {
+                    free_pd0 = 0;
+                    break;
+                }
+            }
             if (free_pd0)
             {
                 free_page(pde2page(pde1));
