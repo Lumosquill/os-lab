@@ -405,7 +405,78 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2411570
+// copy_range - 把 from 页表里 [start, end) 范围内的用户页复制到 to 页表
+//   share = 0: 为每个有效页分配新物理页，拷贝内容，建立映射（普通 fork）
+//   share = 1: 不拷贝，父子映射同一个物理页，引用计数 +1；原本可写的页父子都改成
+//              只读并打上 PTE_COW 标记，等到有人写的时候再由 do_cow_fault 复制（COW）
+//   两个页表都必须是用户地址范围，start、end 按页对齐。成功返回 0，内存不足返回 -E_NO_MEM。
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    do
+    {
+        // 找父进程这一页的页表项；整张页表都不存在就跳到下一张页表
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            struct Page *page = pte2page(*ptep);
+            // 子进程页表项的基本权限：沿用父进程的 R/W/X/U，并预置 A/D
+            uint32_t perm = (*ptep & (PTE_R | PTE_W | PTE_X | PTE_U)) | PTE_A | PTE_D;
+            int ret;
+
+            if (share)
+            {
+                // 可写页，或者本来就是 COW 页（fork 的 fork）：父子都变成只读 + COW
+                if (*ptep & (PTE_W | PTE_COW))
+                {
+                    perm = (perm & ~PTE_W) | PTE_COW;
+                }
+                // 先建立子进程映射（page_insert 会把引用计数 +1），成功后再改父进程的页表项，
+                // 这样中途失败时父进程的页表不会被改动
+                ret = page_insert(to, page, start, perm);
+                if (ret != 0)
+                {
+                    return ret;
+                }
+                if (perm & PTE_COW)
+                {
+                    *ptep = (*ptep & ~PTE_W) | PTE_COW;
+                    tlb_invalidate(from, start); // 父进程的映射变了，刷新 TLB
+                }
+            }
+            else
+            {
+                // 普通复制：父进程的 COW 页对子进程来说是一份私有的、可写的页
+                if (*ptep & PTE_COW)
+                {
+                    perm |= PTE_W;
+                }
+                struct Page *npage = alloc_page();
+                if (npage == NULL)
+                {
+                    return -E_NO_MEM;
+                }
+                memcpy(page2kva(npage), page2kva(page), PGSIZE);
+                ret = page_insert(to, npage, start, perm);
+                if (ret != 0)
+                {
+                    free_page(npage);
+                    return ret;
+                }
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+    return 0;
+}
 
 
 //LAB4 function1 2411433

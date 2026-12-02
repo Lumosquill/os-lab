@@ -202,7 +202,157 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2411570
+// COW 相关开关（可以直接改这里的值，或者在编译选项里 -DCOW_ENABLE=0）
+//   COW_ENABLE   1: fork 时父子共享物理页，写时再复制（Challenge）
+//                0: fork 时立即复制全部用户页（模块三的基础版）
+//   COW_DEBUG    定义后，每次处理 COW 缺页都打印一行，便于演示
+//   COW_DIRTY_SIM 定义后，do_cow_fault 会按 Dirty COW 的方式“带着漏洞”运行，用来做漏洞模拟
+#ifndef COW_ENABLE
+#define COW_ENABLE 1
+#endif
+
+// dup_mmap - 把 from 的地址空间复制到 to：逐个复制 vma，再复制 vma 范围内的页
+//   to 是刚创建、还是空的 mm（pgdir 已由 setup_pgdir 建好）；from 是父进程的 mm
+//   返回 0 成功，失败返回 -E_NO_MEM（已复制的部分由调用者 copy_mm 用 exit_mmap 回收）
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma, *nvma;
+        vma = le2vma(le, list_link);
+        // 新 vma 的范围和权限与父进程完全一致
+        nvma = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (nvma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, nvma);
+
+        // share = 1 表示不复制物理页，父子共享并设为写时复制
+        bool share = COW_ENABLE;
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, share) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
+
+#ifdef COW_DIRTY_SIM
+// 漏洞模拟用：记住“刚刚做过一次 COW 的地址”，对应 Dirty COW 里 fork 后被清掉的写标志
+static uintptr_t cow_sim_done_la = 0;
+#endif
+
+// do_cow_fault - 处理写时复制引起的写缺页（store page fault）
+//   mm   : 出错进程的 mm（用户态写、内核态替用户写，都是 current->mm）
+//   addr : 出错地址（trapframe 里的 tval）
+//   返回 0 表示已经处理好，调用者直接返回，硬件会重新执行那条 store 指令；
+//   返回负数表示这不是一个 COW 缺页（非法访问），调用者按原来的方式处理（杀进程或 panic）。
+//
+// 页面的三种状态（PTE 上的 W、COW 位 + 物理页引用计数 ref）：
+//   独占可写   : W=1, COW=0, ref=1   写：直接成功
+//   共享只读   : W=0, COW=1, ref>1   写：缺页，复制一份新页，换成独占可写，旧页 ref-1
+//   最后一个持有者: W=0, COW=1, ref=1 写：缺页，不用复制，直接把 W 打开
+int do_cow_fault(struct mm_struct *mm, uintptr_t addr)
+{
+    if (mm == NULL)
+    {
+        return -E_INVAL;
+    }
+    uintptr_t la = ROUNDDOWN(addr, PGSIZE);
+    if (!USER_ACCESS(la, la + PGSIZE))
+    {
+        return -E_INVAL;
+    }
+
+    // 1) 这个地址必须落在一个可写的 vma 里：只读 vma（代码段等）上的写是真正的非法访问
+    struct vma_struct *vma = find_vma(mm, la);
+    if (vma == NULL || vma->vm_start > la || !(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL;
+    }
+
+    // 2) 页表项必须有效，并且带 COW 标记：否则不是 COW 造成的缺页
+    pte_t *ptep = get_pte(mm->pgdir, la, 0);
+    if (ptep == NULL || (*ptep & (PTE_V | PTE_COW)) != (PTE_V | PTE_COW))
+    {
+        return -E_INVAL;
+    }
+
+    struct Page *page = pte2page(*ptep);
+    // 复制/恢复之后的权限：保留 R/X/U，打开 W，A/D 预置（与 load_icode 的做法一致）
+    uint32_t perm = (*ptep & (PTE_R | PTE_X | PTE_U)) | PTE_W | PTE_A | PTE_D;
+
+#ifdef COW_DEBUG
+    cprintf("cow: pid %d store fault at 0x%016lx, page ref = %d\n",
+            current->pid, (unsigned long)addr, page_ref(page));
+#endif
+
+#ifdef COW_DIRTY_SIM
+    // ---- 漏洞版本（仅用于模拟 Dirty COW，默认不编译）----
+    // 漏洞的本质：做完一次 COW 之后，处理流程“记住了已经 COW 过”，之后不再检查 PTE 和引用计数，
+    // 直接放行写入。这里的做法是：
+    //   第一次缺页：正常复制，随后模拟“另一个线程把私有页丢弃（madvise DONTNEED）”：
+    //               撤销私有映射，把原来的共享页以只读+COW 的形式映射回来，并记下 la
+    //   第二次缺页：发现 la 是“刚做过 COW 的地址”，就信任它，直接把共享页改成可写 -> 写到了共享页上
+    // 为了让现象集中在数据页上，栈所在的 vma 仍按正常流程处理，否则父子的栈互相写穿，
+    // 程序会在测试断言之前就崩溃
+    if (!(vma->vm_flags & VM_STACK))
+    {
+        if (cow_sim_done_la == la)
+        {
+            cow_sim_done_la = 0;
+            *ptep = (*ptep & ~PTE_COW) | PTE_W | PTE_A | PTE_D; // 没有复制，直接可写
+            tlb_invalidate(mm->pgdir, la);
+            return 0;
+        }
+        struct Page *np = alloc_page();
+        if (np == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        memcpy(page2kva(np), page2kva(page), PGSIZE);
+        if (page_insert(mm->pgdir, np, la, perm) != 0)
+        {
+            free_page(np);
+            return -E_NO_MEM;
+        }
+        // 模拟“私有页被丢弃，共享页被重新映射成只读”
+        page_remove(mm->pgdir, la);
+        page_insert(mm->pgdir, page, la, (perm & ~PTE_W) | PTE_COW);
+        cow_sim_done_la = la;
+        return 0;
+    }
+#endif
+
+    // 3) 引用计数为 1：只剩我一个在用这个页，不用复制，把写权限还给它
+    if (page_ref(page) == 1)
+    {
+        *ptep = (*ptep & ~PTE_COW) | PTE_W | PTE_A | PTE_D;
+        tlb_invalidate(mm->pgdir, la);
+        return 0;
+    }
+
+    // 4) 仍被别人共享：复制一份新页，用 page_insert 换掉映射
+    //    page_insert 会让新页 ref 变成 1，并对旧页执行 ref-1（减到 0 才会真正释放）
+    struct Page *npage = alloc_page();
+    if (npage == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    memcpy(page2kva(npage), page2kva(page), PGSIZE);
+    int ret = page_insert(mm->pgdir, npage, la, perm);
+    if (ret != 0)
+    {
+        free_page(npage);
+        return ret;
+    }
+    return 0;
+}
 
 
 

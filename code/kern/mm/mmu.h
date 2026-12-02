@@ -79,6 +79,9 @@
 #define PTE_A 0x040    // Accessed
 #define PTE_D 0x080    // Dirty
 #define PTE_SOFT 0x300 // Reserved for Software
+// lab5 Challenge(COW)：使用软件保留位的最低位标记“写时复制页”。
+// 带此标记的 PTE 一定没有 PTE_W，写它会触发 store page fault，由 do_cow_fault 处理。
+#define PTE_COW 0x100
 
 #define PAGE_TABLE_DIR (PTE_V)
 #define READ_ONLY (PTE_R | PTE_V)

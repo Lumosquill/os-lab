@@ -168,7 +168,14 @@ void exception_handler(struct trapframe *tf) {
         case CAUSE_FETCH_PAGE_FAULT:
         case CAUSE_LOAD_PAGE_FAULT:
         case CAUSE_STORE_PAGE_FAULT:
-            // [C 的 COW 接入点] 只对 STORE_PAGE_FAULT 有意义，C 在这里加 1-2 行：
+            //lab5 function3 2411570 COW 接入点：写缺页先按写时复制处理。
+            // 用户态的写和内核态替用户写（如 sys_wait 往用户栈上的 code_store 写）都可能碰到 COW 页；
+            // 处理成功就直接 break，epc 不变，返回后硬件会重新执行出错的那条 store 指令。
+            if (tf->cause == CAUSE_STORE_PAGE_FAULT && current != NULL && current->mm != NULL
+                && do_cow_fault(current->mm, tf->tval) == 0)
+            {
+                break;
+            }
             if (trap_in_kernel(tf)) 
             {
                 print_trapframe(tf);
