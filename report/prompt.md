@@ -397,3 +397,48 @@ Post: do_cow_fault 返回 0 就 break，其余情况保持原有处理。
 
 验收：能编译；COW_ENABLE 为 0 和 1 时 cowtest 都输出 cowtest pass.；exit、badarg、forktest、spin 仍通过；init check memory pass. 仍然成立。
 ````
+
+---
+
+## 2410699 张欣妍（成员 A）：分支任务 gdb 调试
+
+### 提示词 1：为什么看不到用户程序的源码
+
+````markdown
+[PROMPT]
+lab5 里我在 gdb 中执行 `b user/libs/syscall.c:19`，gdb 报 `No source file named user/libs/syscall.c`。请解释：
+1) lab5 的用户程序是怎么进入内核镜像的？
+2) 为什么 make debug / make gdb 只带了内核的符号表？
+3) 不改 Makefile 的前提下，在 gdb 里给用户程序下断点的正确做法是什么？
+
+[RELY]
+- 用户程序经 `objcopy --format=binary` 链接进内核镜像，内核里只有它的字节，没有 ELF 符号表；
+- `bin/kernel` 的调试信息只覆盖内核自己的编译单元；
+- 需要在 gdb 会话里 `add-symbol-file obj/__user_hello.out`，再对用户源码下断点。
+
+[ITERATION]
+第一版回答建议用 `-g` 重新编译用户程序并在 Makefile 里加 `-ex add-symbol-file`，这会改动构建脚本，不是最小改动。
+追问“不改 Makefile 能不能做到”后，改为在 gdb 里手动 `add-symbol-file`，实测断点能命中用户态 `syscall`。
+
+[GUARANTEE]
+不改 Makefile；只在 gdb 会话内加载符号；断点最终命中的是用户态 `ecall` 附近。
+````
+
+### 提示词 2：QEMU 如何模拟 ecall / sret
+
+````markdown
+[PROMPT]
+qemu-system-riscv64 4.1.1 的源码里，`ecall` 和 `sret` 分别由哪个函数处理？请给出从客户机指令到 C 函数的调用链，并说明 RISC-V 的 `sepc` 在 `ecall` 时指向哪条指令。
+
+[RELY]
+- `target/riscv/insn_trans/trans_rvi.c.inc`：`trans_ecall` / `trans_sret` 在翻译期生成 helper 调用并结束当前 TB；
+- 4.1.1 没有独立的 `helper_ecall`，`ecall` 走通用异常注入 → `riscv_cpu_do_interrupt`（`cpu_helper.c`），按 `env->priv` 映射为 `RISCV_EXCP_U_ECALL=8`，写 `env->scause`、`env->sepc = env->pc`（仍指向 `ecall`）、`env->pc = stvec`；
+- `sret` 有 `helper_sret`（`op_helper.c`），取 `retpc = env->sepc`，按 `mstatus` 的 SPP/SPIE/SIE 处理并 `riscv_cpu_set_mode(env, prev_priv)`。
+
+[ITERATION]
+最初答成“`ecall` 由 `helper_ecall` 处理”。但 `nm -C qemu-system-riscv64 | grep helper_ecall` 没有输出，说明 4.1.1 里不存在这个符号。
+追问后改为在 `riscv_cpu_do_interrupt` 上下断点，实测命中，`sepc` 仍为 `0x8000a0`、`scause=0x8`，与文档一致。
+
+[GUARANTEE]
+回答中出现的符号必须能在目标 QEMU 二进制里用 `nm` 解析，否则改用上一层的通用函数（如 `riscv_cpu_do_interrupt`）。
+````

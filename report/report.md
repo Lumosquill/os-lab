@@ -905,7 +905,7 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 <font color="">**关键逻辑：**</font>
 
 1. <font color="">**父子独立靠“先分配、再拷贝、再映射”**：基础版里子进程的每一页都是新分配的物理页，内容拷贝自父进程，之后双方的写互不影响。</font>
-2. <font color="r>**mm 的引用计数与回收配套**：`copy_mm` 成功才让 `mm_count` 加 1，`do_exit`在 `mm_count` 减到 0 时才调用 `exit_mmap`、`put_pgdir`、`mm_destroy`。两边配套，`init_main` 末尾的“空闲页数不变”检查才能通过。</font>
+2. <font color="red">**mm 的引用计数与回收配套**：`copy_mm` 成功才让 `mm_count` 加 1，`do_exit`在 `mm_count` 减到 0 时才调用 `exit_mmap`、`put_pgdir`、`mm_destroy`。两边配套，`init_main` 末尾的“空闲页数不变”检查才能通过。</font>
 3. <font color="">**亲属关系决定 `do_wait` 能不能工作**：`do_fork` 里 `parent = current` 加 `set_links`， `do_wait` 才能通过 `cptr/optr` 找到子进程，`init_main` 里的 `nr_process == 2` 断言才成立。</font>
 4. <font color="">**fork 的两个返回值**：父进程拿到子 pid（`do_fork` 的返回值），子进程拿到 0（`copy_thread` 设置的 `a0`），子进程从 `forkret` 经 `__trapret` 回到用户态时继续执行 `fork` 之后的代码。</font>
 
@@ -1167,7 +1167,7 @@ qemu-system-riscv64 -machine virt -nographic -bios default \
 
 **原因：**
 
-Lab5 的重点是特权级切换、系统调用和进程复制，此时还没有文件系统（后续实验才做），也没有按需分页；如果用“磁盘 + 文件系统 + 按需调页”的完整加载路径，会引入大量与本章目标无关的复杂度。链接进内核镜像让构建链最简单、镜像自包含、实验可复现；`--format=binary` 还能直接给出起止符号，方便 `kernel_execve` 取镜像。代价是内核体积变大、不能运行任意程序、没有 ASLR，而且调试用户程序时要手动 `add-symbol-file`（见第 6 节）——因为内核镜像里只有用户程序的裸字节，没有它的 ELF 符号表。
+Lab5 的重点是特权级切换、系统调用和进程复制，此时还没有文件系统，也没有按需分页；如果用“磁盘 + 文件系统 + 按需调页”的完整加载路径，会引入大量与本章目标无关的复杂度。链接进内核镜像让构建链最简单、镜像自包含、实验可复现；`--format=binary` 还能直接给出起止符号，方便 `kernel_execve` 取镜像。代价是内核体积变大、不能运行任意程序、没有 ASLR，而且调试用户程序时要手动 `add-symbol-file`（见第 6 节）——因为内核镜像里只有用户程序的裸字节，没有它的 ELF 符号表。
 
 ### Challenge 题目 2：实现 Copy on Write（COW）机制
 
@@ -1609,8 +1609,102 @@ static uintptr_t cow_sim_done_la = 0;
 
 **负责人：2410699-张欣妍**
 
-> 说明：本节的操作流程、QEMU 源码分析和观察要点已经写完；具体的寄存器数值、调用栈与截图依赖“B/C 合入后 `hello` 能跑起来”，属最后收尾任务，实测后补入标记为【待实测】的位置。
+本节按“两重 gdb 观测一次系统调用的完整往返”完成实测：第一重连 QEMU 的 gdbstub 调 ucore，第二重用 `gdb -p` 附加 QEMU 进程看模拟器。被调试程序选 `hello`，它的第一条系统调用就是 `SYS_putc`，链路最短；用户程序符号表为 `obj/__user_hello.out`。
 
+#### 调试目标与两重 gdb 的分工
+
+目标是完整观测一次“U 态 `ecall` 陷入 S 态 → 内核处理 → `sret` 返回 U 态”。`ecall` 和 `sret` 是客户机指令，真正执行它们的是 QEMU 的 C 代码，所以需要两重 gdb：
+
+| 终端 | 连的是什么 | 作用 | 连接方式 |
+| --- | --- | --- | --- |
+| 左 | QEMU（`-s -S`） | 运行 ucore 虚拟机 | `make debug QEMU=…` |
+| 中（第二重） | QEMU 进程本身（本地 ptrace） | 看 QEMU 如何模拟 `ecall`/`sret` | `sudo gdb -p <qemu pid>` |
+| 右（第一重） | QEMU 的 gdbstub（`:1234`） | 断点、单步、看寄存器/内存 | `riscv64-unknown-elf-gdb` + `target remote :1234` |
+
+`-s` 等价于 `-gdb tcp::1234`，即 QEMU 在本机 1234 端口上开一个 gdbstub（GDB 远程调试协议的服务端）；`-S` 让 CPU 启动后先冻住，等第一重 gdb 连上再跑。中终端不经过该端口，而是用 ptrace 附加 QEMU 进程本身，所以两者看到的是完全不同的两层。
+
+#### 环境与关键设置
+
+- 第一重用 `riscv64-unknown-elf-gdb`（本机 16.3）；第二重必须附加**带调试符号**的 QEMU（`~/qemu-build/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64`），`helper_sret`、`riscv_cpu_do_interrupt` 都能解析。4.1.1 **没有** `helper_ecall` 符号：`ecall` 由通用的 `riscv_cpu_do_interrupt` 处理，只有 `sret` 有独立的 `helper_sret`。
+- WSL 默认 `ptrace_scope=1`，普通用户 `gdb -p` 会被拒，因此第二重用 `sudo gdb -p`（或先 `sudo sysctl -w kernel.yama.ptrace_scope=0`）。
+- 两个 gdb 里必须提前做的设置：
+
+```gdb
+set pagination off      # 防止输出分页卡住
+set confirm off         # 自动确认 add-symbol-file 的 (y or n)
+set remotetimeout unlimited   # 第二重停住 QEMU 时，第一重的请求要一直等
+handle SIGINT stop nopass     # 第二重 Ctrl+C 只停 gdb，不把 SIGINT 传给 QEMU
+```
+
+`remotetimeout` 的原因是实测出来的：第二重 `Ctrl+C` 停住 QEMU 后，第一重发出的、需要 QEMU 主循环（BQL）的请求（例如插入断点）会一直等待；若不设成无限，就会超时报 `Ignoring packet error, continuing`，两边的包序随之错乱。实测中还有一个细节：此时 `info registers pc` 仍能秒回（读寄存器走 vCPU/gdbstub 线程），而 `break` 会卡住（要拿 BQL 写客户机内存）。
+
+#### 操作步骤
+
+1. **左终端**：`make build-hello` 后 `make debug QEMU=$HOME/qemu-build/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64`，QEMU 停在 `-S` 等待连接。
+2. **右终端**：`riscv64-unknown-elf-gdb -ex 'set pagination off' -ex 'set confirm off' -ex 'file bin/kernel' -ex 'set arch riscv:rv64' -ex 'target remote localhost:1234'` 连上后，先 `add-symbol-file obj/__user_hello.out`，再 `break user/libs/syscall.c:19`。
+3. 实测 `break user/libs/syscall.c:19` 落在 `0x80008e`——`break 文件:行号` 断在 C 语句开头，而 `ecall` 在内联汇编的最后一条。因此改为 `delete breakpoints` + `break *0x8000a0`，正好停在 `ecall` 上（见下图）。
+
+![第一重 gdb 停在 ecall](images/lab5_gdb_ecall.png)
+
+4. **中终端**：`pgrep -af qemu-system-riscv64` 会列出两条（`make debug` 与真正的 `qemu-system-riscv64 -machine virt …`），取后者；`sudo gdb -q -p <pid>` 附加后先 `handle SIGINT stop nopass`，再 `break helper_sret`、`c`。注意 `gdb -p` 附加的瞬间会暂停 QEMU 的全部线程，必须执行完这条 `c`，右终端才会继续。
+5. **右终端**：`break kern/trap/trapentry.S:140`、`c`，命中 `__trapret` 的 `sret`（`0xffffffffc0200e12`）；此时 `sp=0x7ffffe50` 已是用户栈——`RESTORE_ALL` 的最后一条 `ld sp,16(sp)`（`kern/trap/trapentry.S:123`）已经把 `sp` 恢复成用户栈指针。
+6. **右终端** `si` 执行 `sret`，中终端命中 `helper_sret`。中终端依次执行：
+
+```gdb
+bt
+p/x env->sepc
+p env->priv
+p/x env->mstatus
+until 99
+p env->priv
+```
+
+实测 `env->sepc=0x8000a4`、`env->priv=1`、`env->mstatus=0x8000000000046020`（SPP=0、SIE=0、SPIE=1）；`until 99` 走到 `riscv_cpu_set_mode(env, prev_priv)` 之后，`env->priv` 变为 `0`。`bt` 的调用链为 `helper_sret ← code_gen_buffer ← cpu_tb_exec ← cpu_loop_exec_tb ← cpu_exec ← qemu_tcg_cpu_thread_fn`（见下图）。
+
+![第二重 gdb 停在 helper_sret](images/lab5_gdb_qemu_sret.png)
+
+7. **中终端** `delete breakpoints`、`c` 放行；**右终端** `info registers pc` 读回 `0x8000a4`（`ecall` 的下一条），随后 `delete breakpoints`、`c`，左终端打印 `hello pass.`。右终端最后出现 `Remote connection closed`（见下图）。
+
+![sret 后回到用户态](images/lab5_gdb_user_return.png)
+
+#### 观察要点
+
+| 时刻 | 关键状态 | 实测值 |
+| --- | --- | --- |
+| `ecall` 前 | 右终端 `info registers pc a0 a1` | `pc=0x8000a0`、`a0=0x1e`（30 = `SYS_putc`）、`a1=0x48`（'H'） |
+| 用户源码断点 | 右终端 `b user/libs/syscall.c:19` | 落在 `0x80008e`（语句开头，非 `ecall`） |
+| `ecall` 指令 | 右终端 `x/4i $pc` | `0x8000a0 <syscall+46>: ecall` |
+| QEMU 注入 `ecall` | 中终端 `riscv_cpu_do_interrupt` | `sepc` 仍指向 `0x8000a0`，`scause=0x8`（U_ECALL），`pc` 跳 `stvec`（`__alltraps`），`priv` 由 U 变 S |
+| `sret` 位置 | 右终端 `b kern/trap/trapentry.S:140` | `0xffffffffc0200e12 <__trapret+86>` |
+| `sret` 前 | 右终端 `info registers pc sp` | `pc=0xffffffffc0200e12`、`sp=0x7ffffe50`（用户栈） |
+| QEMU 处理 `sret` | 中终端 `helper_sret` | `env->sepc=0x8000a4`、`env->priv=1`、`env->mstatus=0x8000000000046020` |
+| `sret` 完成后 | 中终端 `p env->priv` | `0`（U 态） |
+| 回到用户 | 右终端 `info registers pc` | `0x8000a4 <syscall+50>`（`ecall` 下一条） |
+
+#### QEMU 源码与 TCG
+
+| 文件 | 关键内容 |
+| --- | --- |
+| `target/riscv/insn_trans/trans_rvi.c.inc` | `trans_ecall`、`trans_sret`：翻译期把指令变成“调用 helper + 结束当前 TB” |
+| `target/riscv/op_helper.c` | `helper_sret`：取 `retpc=env->sepc`，按 `mstatus` 的 SPP/SPIE/SIE 处理，调用 `riscv_cpu_set_mode(env, prev_priv)` |
+| `target/riscv/cpu_helper.c` | `riscv_cpu_do_interrupt`：按 `cause` 与 `env->priv` 换算异常号（`ecall_cause_map[PRV_U] = RISCV_EXCP_U_ECALL = 8`），写 `env->scause`、`env->sepc = env->pc`、`env->pc = stvec`，并置 `SPP/SPIE/SIE` |
+| `accel/tcg/translate-all.c` | `tb_gen_code`：基本块翻译与缓存 |
+| `tcg/tcg.c`、`tcg/tcg-op.c` | TCG IR 到宿主指令；`qemu_ld/qemu_st` 走 softmmu |
+
+4.1.1 的 `ecall` 没有独立 helper，走的是通用异常注入路径（`generate_exception` → `helper_raise_exception` → `riscv_cpu_do_interrupt`），所以第二重 gdb 里能断到的是 `riscv_cpu_do_interrupt` 而不是 `helper_ecall`；`sret` 则有专门的 `helper_sret`。
+
+**TCG**：QEMU 把客户机的基本块（TB）一次性翻译成宿主指令并缓存，同一 TB 下次直接执行。`ecall`/`sret` 在翻译期被翻成“调用 helper + 结束当前 TB”，运行期 helper 修改 `sepc/scause/priv` 后 `cpu_loop_exit` 回主循环，再跳到 `stvec`。第二重 gdb 的 `bt` 里 `code_gen_buffer ← cpu_tb_exec ← cpu_loop_exec_tb` 正是这一机制的体现。
+
+**与 lab2 的关系**：lab2 观测的地址翻译同样发生在 TCG 路径上——客户机 load/store 被翻成 `qemu_ld/qemu_st`，miss 时走 `riscv_cpu_tlb_fill → get_physical_address`。两个实验的双重 gdb 是同一套方法：第一重停在客户机的“必经指令”，第二重停在 QEMU 对应的 C 函数，区别只是 helper 从地址翻译换成了异常注入/返回。
+
+#### 实测中遇到的问题：
+
+1. `b user/libs/syscall.c:19` 报 `No source file named`——用户程序是裸二进制，内核镜像里没有它的 ELF 符号表，需 `add-symbol-file obj/__user_hello.out`。
+2. 加完符号后断点落在 `0x80008e` 而不是 `ecall`——`break 文件:行号` 断在 C 语句开头；演示改为 `b *0x8000a0`。
+3. QEMU 4.1.1 没有 `helper_ecall` 符号——`ecall` 由 `riscv_cpu_do_interrupt` 统一处理，`sret` 才有独立的 `helper_sret`。
+4. 第一重 gdb 读 CSR 失败：`info registers sstatus sepc scause stvec` 报 `remote failure reply '14'`，4.1.1 的 gdbstub 不导出这些寄存器；CSR 一律到第二重 gdb 用 `env->...` 看。
+5. `pgrep -af qemu-system-riscv64` 会同时列出 `make debug` 与真正的 QEMU，附加到前者会得到“线程名 `make`、`helper_sret` pending”的假象；要选命令行带 `-machine virt` 的那条。
+6. `helper_sret` 断点会命中每一次 `sret`：`hello` 每打印一个字符都要过一次，看完必须立刻 `delete breakpoints`，否则客户机会被拖成逐字符执行（表现为串口只输出一个 `H` 就停住）。另外 `gdb -p` 附加的瞬间会暂停 QEMU，中终端必须在 `break helper_sret` 后 `c`，右终端才会继续。
 
 
 
@@ -1754,9 +1848,8 @@ static uintptr_t cow_sim_done_la = 0;
 
 面对复杂的内核输出日志（如 kernel panic 的堆栈信息），AI 不仅解释了哪些 Panic 是正常的收尾逻辑，还协助我将枯燥的运行结果整理成了逻辑清晰的 Markdown 表格和测试说明，使实验报告的“测试与验证”部分更加专业。
 
-<font color="">**成员 C（何美璇 2411570）：**</font>
+**成员 C（何美璇 2411570）：**
 
 本次实验中，我发现 AI 编写状态机时容易遗漏没有明确列出的异常情况。在实现 `do_cow_fault` 时，我最初只描述了引用计数大于 1 时复制页面、等于 1 时恢复写权限两种情况，AI 也只覆盖了这两条路径，忽略了非 COW 缺页和 `vma` 不可写等情况。后来，我将非 COW 缺页返回 `-E_INVAL`、交回原异常处理作为独立 Case，并通过宿主机模拟补充非法写检查，才完善了状态机。可见对于此类问题的说明，除了正常流程，还必须明确错误状态和回退路径。
-
 
 另一个体会是，AI 默认只写功能代码，不会主动给内核加观测点。COW 的引用计数、页表项权限和缺页发生在哪个特权级，在串口里都看不见，只看 `cowtest pass.` 无法判断中间状态对不对。后来我要求它在 `do_cow_fault` 里加 `COW_DEBUG`，打印页号、`page ref` 和 PTE 权限；例如 fork 的 fork 那次，日志里引用计数从 3 降到 2、再降到 1，才能确认没有多复制或漏释放。对内核这种内部状态多的代码，让 AI 写“能观测”的代码是非常有助于测试和验证的。
