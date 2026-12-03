@@ -292,4 +292,108 @@ Requirements: 检查标志、设置标志与唤醒睡眠目标必须在同一临
 
 ## 2411570 何美璇（成员 C）
 
-> 待补充：功能模块三（`do_fork/copy_mm/dup_mmap/copy_range`）与 Challenge（COW）的最终提示词、spec 与迭代记录。
+### 功能模块三提示词
+
+````markdown
+[PROMPT]
+任务：修改 lab5 的 kern/process/proc.c、kern/mm/vmm.c、kern/mm/pmm.c，实现“复制用户进程”功能模块。该模块让 sys_fork 能产生一个地址空间内容与父进程相同、但互相独立的子进程。需要补全或替换的位置共四处：
+(1) proc.c 中带 “//lab5 function3 YOUR CODE update copy_mm” 的位置：把 lab4 的 copy_mm 改成同时支持内核线程和用户进程；
+(2) proc.c 的 do_fork：把 list_add 加 nr_process++ 改为 set_links，并加上 current->wait_state == 0 的断言；
+(3) vmm.c 中带 “//lab5 function3 YOUR CODE” 的位置：实现 dup_mmap；
+(4) pmm.c 中带 “//lab5 function3 YOUR CODE” 的位置：实现 copy_range，本模块只实现 share == 0 的逐页复制，share == 1 留给后面的 COW 提示词。
+操作要求：你必须在项目中修改实际文件，而不是仅展示代码。保留现有代码；只改上述四处；不要修改 alloc_proc / kernel_thread / copy_thread（lab4 代码，复核即可）、不要修改 function2 与 function4 标记处的函数（成员 B 负责）、不要修改 syscall.c / trap.c / trapentry.S（成员 A 负责）；把标记中的 “YOUR CODE” 替换为学号 2411570。proc.c 与 pmm.c 使用 CRLF 换行，vmm.c 使用 LF 换行，各自保持原有风格和缩进。
+输出要求：直接完成文件修改，最后用简短文字说明改了哪些文件、哪些函数，以及你对失败路径回收顺序的处理。
+
+[RELY]
+1) 调用链：sys_fork（A）调用 do_fork(0, tf->gpr.sp, tf)；kernel_thread 以 clone_flags | CLONE_VM 调用 do_fork，此时 current->mm 为 NULL（内核线程）。
+2) proc.h 中 do_fork 的签名为 int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)，CLONE_VM 是 clone_flags 的一位；proc_struct 中有 mm、pgdir（物理地址，供 satp 使用）、parent、wait_state、cptr/yptr/optr。
+3) vmm.h：struct mm_struct 含 mmap_list、pgdir（内核虚拟地址）、map_count、mm_count、mm_lock；mm_create（mm_count 初值为 0）、mm_destroy、mm_count_inc、lock_mm / unlock_mm、vma_create(start, end, flags)、insert_vma_struct、le2vma、exit_mmap（内部断言 mm_count == 0，先 unmap_range 再 exit_range）。
+4) proc.c 已有 static 辅助：setup_pgdir(mm)、put_pgdir(mm)、set_links、get_pid、hash_proc、setup_kstack、put_kstack、copy_thread、wakeup_proc（sched.h）；copy_thread 会把父 tf 复制到子进程内核栈顶，a0 置 0，sp 取传入的 stack。
+5) pmm.c 已有：get_pte(pgdir, la, create)、page_insert(pgdir, page, la, perm)（新页引用计数加 1，若原来有别的页则对旧页减 1）、alloc_page / free_page、page2kva、pte2page、tlb_invalidate；mmu.h 中 PTE_USER 只含 R/W/X/U/V，不含 A/D；memlayout.h 中 USER_ACCESS(start, end)。
+6) 成员 B 的 load_icode 对所有用户页预置 PTE_A | PTE_D；do_exit 在 mm_count_dec 为 0 时依次 exit_mmap、put_pgdir、mm_destroy；init_main 在所有子进程回收后断言 nr_process == 2 且空闲页数、内核堆分配量与起点一致。
+7) 错误码：内存不足统一返回 -E_NO_MEM（error.h）。
+
+[GUARANTEE]
+- 所有函数签名保持不变；修改只发生在上述四处。
+- copy_mm：current->mm 为 NULL 时返回 0；clone_flags 含 CLONE_VM 时共享同一个 mm，mm_count 加 1；否则新建 mm 和页目录，在 lock_mm(oldmm) 保护下调用 dup_mmap，成功后 mm_count 加 1，设置 proc->mm 和 proc->pgdir = PADDR(mm->pgdir)；失败时按 exit_mmap、put_pgdir、mm_destroy 的顺序回收，返回非 0。
+- do_fork：proc->parent = current；断言 current->wait_state == 0；pid 分配、hash_proc、set_links 在关中断区间内完成；成功返回子进程 pid；失败时 copy_mm 之前创建的内核栈和 proc_struct 要释放。
+- dup_mmap：遍历 from 的每个 vma，在 to 中建立范围、权限相同的 vma 并插入，再调用 copy_range；任一步失败返回 -E_NO_MEM。
+- copy_range（share == 0）：按页处理 [start, end)；get_pte 返回 NULL 时跳到下一个页表覆盖的范围；对每个有效页分配新页、拷贝内容、用 page_insert 建立映射，权限取父进程的 R/W/X/U 并预置 A/D；若父页带 PTE_COW，子页是私有页，要补 PTE_W、不继承 COW 标记；page_insert 失败要释放新页；不修改父进程的页表。
+
+[SPECIFICATION]
+## copy_mm
+Pre: current 为发起 fork 的进程；proc 为新建的 proc_struct；clone_flags 来自 do_fork。
+Post: 成功时 proc->mm、proc->pgdir 就绪（或保持 NULL / 初值，若 current 为内核线程）；失败时没有任何资源泄漏。
+Cases:
+- current->mm == NULL：返回 0，不改 proc。
+- CLONE_VM：proc->mm = current->mm，mm_count 加 1。
+- 否则：创建 mm 与页目录，dup_mmap 成功后 mm_count 加 1。
+- mm_create 失败、setup_pgdir 失败、dup_mmap 失败：分别回收到对应层次，返回 -E_NO_MEM 或 dup_mmap 的返回值。
+Requirements: 失败路径上调用 exit_mmap 时 mm_count 必须仍为 0。
+## do_fork
+Pre: 在 syscall 或 kernel_thread 上下文中调用，current 在运行。
+Post: 成功时新进程进入 RUNNABLE，加入进程链表并建立亲属关系，返回子 pid。
+Requirements: 使用 set_links，不使用 list_add 加 nr_process++；断言 current->wait_state == 0。
+## dup_mmap
+Pre: to 是刚创建的空 mm 且 pgdir 已建好；from 是父进程 mm 且调用者已持有 mm_lock。
+Post: to 的 vma 链表与 from 一一对应，范围内的页已复制。
+## copy_range
+Pre: start、end 按页对齐，且 USER_ACCESS(start, end)。
+Post: 对 from 中每个有效页，to 中有内容相同的独立物理页。
+Requirements: 子进程页预置 A/D；失败时释放新分配的页；不泄漏页引用计数。
+
+验收：修改后能编译；fork 类用例 exit、badarg、forktest、spin、waitkill 能运行（COW_ENABLE 设为 0）；所有用例结尾 init check memory pass. 仍然成立（空闲页数、内核堆分配量和 nr_process 复原）。
+````
+
+### Challenge 2（COW）提示词
+
+````markdown
+[PROMPT]
+任务：在已经完成的“复制用户进程”基础上，为 lab5 实现 Copy on Write（COW）：fork 时父子共享用户物理页并设为只读，写时才复制。需要改以下位置，必须修改实际文件：
+(1) kern/mm/mmu.h：新增 PTE_COW（软件位）；
+(2) kern/mm/pmm.c 的 copy_range：实现 share == 1 的分支；
+(3) kern/mm/vmm.c：dup_mmap 里 share 由 COW_ENABLE 开关决定；新增 do_cow_fault，并在 vmm.h 中声明；
+(4) kern/trap/trap.c：在 exception_handler 里成员 A 留下的 “COW 接入点” 位置接入 do_cow_fault；
+(5) 新增 user/cowtest.c 作为测试程序。
+操作要求：保留现有代码；只改上述位置；不要修改 syscall.c、trapentry.S，也不要修改 trap.c 里 A 写的其他分支；把标记中的 “YOUR CODE” 或 “C 的 COW 接入点” 处替换为带学号 2411570 的注释。proc.c、pmm.c、trap.c 使用 CRLF 换行，vmm.c、vmm.h、mmu.h 使用 LF 换行。
+输出要求：直接完成文件修改，最后说明改了哪些文件、do_cow_fault 的判断顺序，以及内核态写缺页如何处理。
+
+[RELY]
+1) trap.c 的 exception_handler 中，A 把 CAUSE_FETCH_PAGE_FAULT / CAUSE_LOAD_PAGE_FAULT / CAUSE_STORE_PAGE_FAULT 放在同一个分支，注释位置写着 “C 的 COW 接入点”；用户态缺页原本是 print_trapframe 后杀进程，内核态缺页是 panic。trapframe 里用 tf->cause 取原因、tf->tval 取出错地址。
+2) sys_wait 经 copy_to_user 在内核态往用户内存写 code_store；若该页是共享页，缺页发生在 S 态。trap() 对内核态陷入不做调度检查。
+3) 页表项：PTE_W、PTE_A、PTE_D 等定义在 mmu.h，PTE_SOFT（0x300）保留给软件；RISC-V 要求带 W 的页必须带 R；成员 B 的 load_icode 对所有用户页预置 A/D。
+4) page_insert(pgdir, page, la, perm)：先让新页引用计数加 1，若原来有别的页则对旧页执行 page_remove_pte（减 1，为 0 才释放），再写入新的页表项并刷新 TLB。unmap_range / exit_mmap 经 page_remove_pte 减引用计数。
+5) vma：find_vma、VM_WRITE；USER_ACCESS(start, end)；alloc_page / free_page / page_ref / page2kva / pte2page / tlb_invalidate。
+6) 进入 trap 时硬件清 sstatus.SIE，处理期间不会被时钟中断打断；本系统为单核。
+7) vmm.c 里没有 do_pgfault，需要新增函数；用户态程序可以用 fork、yield、waitpid、getpid、exit、assert、cprintf（user/libs/ulib.h）。
+
+[GUARANTEE]
+- int do_cow_fault(struct mm_struct *mm, uintptr_t addr)：返回 0 表示已处理，返回 -E_INVAL 表示不是 COW 缺页，返回 -E_NO_MEM 表示分配失败。
+- copy_range 的 share == 1 分支：对有效页不拷贝，用 page_insert 让子进程映射同一物理页（引用计数加 1）；可写页或已带 PTE_COW 的页，父子页表项均清 W、置 COW；只读页只共享，不加 COW；先建立子进程映射，成功后再修改父进程页表项，并 tlb_invalidate。
+- copy_range 的 share == 0 分支：父进程的页若带 COW，子进程的私有页要可写。
+- do_cow_fault：依次检查地址在用户空间、所在 vma 有 VM_WRITE、页表项有效且带 PTE_COW；引用计数为 1 时直接打开 W 并清 COW；否则分配新页、拷贝、用 page_insert 换映射；成功不修改 epc。
+- 用户态和内核态的 store page fault 都要处理；非 COW 缺页仍走 A 原来的逻辑；COW_ENABLE 为 0 时回到基础复制版。
+- 不保存“已经处理过”的状态，每次缺页只根据页表项和引用计数判断。
+
+[SPECIFICATION]
+## do_cow_fault
+Pre: mm 为出错进程的 mm；addr 是 tval。
+Post: 返回 0 时该页对应的页表项带 W、不带 COW，且内容与处理前一致；旧页引用计数相应减少。
+Cases:
+- mm == NULL、地址不在用户空间、vma 不存在或无 VM_WRITE：返回 -E_INVAL。
+- 页表项无效或不带 PTE_COW：返回 -E_INVAL。
+- 引用计数为 1：原地恢复写权限。
+- 引用计数大于 1：复制到新页并换映射。
+- alloc_page 失败：返回 -E_NO_MEM，不改页表。
+Requirements: 处理成功后不得再次因同一次写而缺页；不得泄漏页。
+## copy_range（share == 1）
+Pre: start、end 页对齐且在用户空间。
+Post: 子进程对每个有效页有映射，物理页引用计数加 1；可写页父子均变为只读加 COW。
+## trap.c 接入
+Pre: tf->cause 为 CAUSE_STORE_PAGE_FAULT 且 current->mm 非空。
+Post: do_cow_fault 返回 0 就 break，其余情况保持原有处理。
+## cowtest
+覆盖：子进程先写、父进程后写、父进程先写仍共享的页、内核态 waitpid 写用户内存、栈变量、fork 的 fork；结尾输出 cowtest pass.。
+
+验收：能编译；COW_ENABLE 为 0 和 1 时 cowtest 都输出 cowtest pass.；exit、badarg、forktest、spin 仍通过；init check memory pass. 仍然成立。
+````
