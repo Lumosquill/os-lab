@@ -140,7 +140,17 @@ alloc_proc(void)
         // （memset 已经清零，这里写出来是为了让“新进程没有等待状态、没有任何亲属”一目了然）
         proc->wait_state = 0;                        // 不在等待任何事件
         proc->cptr = proc->yptr = proc->optr = NULL; // 还没有子进程、也没有兄弟进程
+        
+        //lab6 function1-1 2410699 update alloc_proc
+        // 调度字段：新进程还没进入任何运行队列，也没被调度过
+        proc->rq = NULL;                        // 尚未挂到 run_queue
+        proc->time_slice = 0;                   // 由调度类的 enqueue 归一为 max_time_slice
+        list_init(&(proc->run_link));           // 空链表节点，可安全 list_add/list_del_init
+        skew_heap_init(&(proc->lab6_run_pool)); // 空斜堆节点，可直接 skew_heap_insert
+        proc->lab6_stride = 0;                  // Stride 初值（最小调度权）
+        proc->lab6_priority = 0;                // 0=未设置，由 lab6_set_priority / stride 兜底归一
     }
+       
     return proc;
 }
 

@@ -115,13 +115,14 @@ void interrupt_handler(struct trapframe *tf) {
             // OpenSBI 一次只能设定一个时钟事件，必须每拍重新续期，否则只会收到一次中断
             clock_set_next_event();
             ticks++;
-            // lab5：lab3 里这里是打印 "100 ticks" 并在若干次后关机。
-            // lab5 的评分构建带 -DDEBUG_GRADE，print_ticks 会直接 panic，而且进程需要被时钟抢占，
-            // 所以改为每 TICK_NUM 个 tick 置位当前进程的 need_resched，由 trap() 返回前的 schedule() 处理。
-            if (ticks % TICK_NUM == 0) {
-                assert(current);
-                current->need_resched = 1;
+            
+            //lab6 function1-2 2410699 update interrupt_handler
+            // 每个 tick 都把节拍交给当前调度类：RR/Stride 的 proc_tick 负责 time_slice--，
+            // 耗尽时置 need_resched，由 trap() 返回用户态前的 schedule() 统一换人。
+            if (current != NULL) {
+                sched_class_proc_tick(current);
             }
+
             break;
         case IRQ_S_SOFT:
             cprintf("Supervisor software interrupt\n");
