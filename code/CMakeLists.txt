@@ -64,6 +64,7 @@ add_executable(lab6
         kern/process/proc.h
         kern/schedule/default_sched.h
         kern/schedule/default_sched_stride.c
+        kern/schedule/other_sched.c
         kern/schedule/sched.c
         kern/schedule/sched.h
         kern/sync/sync.h

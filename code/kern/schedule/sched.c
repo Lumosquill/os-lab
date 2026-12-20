@@ -54,6 +54,7 @@ void sched_init(void)
 
     sched_class = &default_sched_class;
 
+    sched_class = sched_class_override(sched_class); // Challenge 1：按 -DUSE_SCHED_xxx 切换算法，未定义则不变
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
     sched_class->init(rq);
