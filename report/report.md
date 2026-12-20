@@ -14,7 +14,7 @@
 
 | 成员          | 负责的练习/模块                            | 负责的实验报告模块                |
 | ----------- | -------------------------------- | --------------------- |
-| 2410699-张欣妍 |              |  |
+| 2410699-张欣妍 | 模块一（任务 1-1 更新进程控制块初始化、任务 1-2 更新时钟中断、任务 1-3 理解调度器框架） | 功能模块一相关部分（含任务 1-3 理解题） |
 | 2411433-李烁菲 | 模块二+challenge1 |  实验目的、整体分析、OS知识点对照、负责模块相关部分                   |
 | 2411570-何美璇 |                      |    |
 
@@ -82,16 +82,16 @@ Lab 6 对调度子系统进行了面向对象式的重构：
        |
        v
   interrupt_handler() ---> 重设时钟事件，调用 sched_class_proc_tick(current)
-       |                     └─ 更新时间片 / 队列状态，必要时置位 current->need_resched = 1
+       |                     └─ 更新时间片，必要时置位 current->need_resched = 1（不改队列状态）
        v
-  trap() 返回前检查 -----> 若 need_resched == 1，调用 schedule()
+  trap() 返回前检查 -----> 仅 !in_kernel（返回用户态前）检查：先查 PF_EXITING，再在 need_resched == 1 时调用 schedule()
        |
        v
   schedule()
     |-- 1. 若 current 仍为 PROC_RUNNABLE，调用 enqueue(current) 重新入队（idleproc 除外）
     |-- 2. 调用 pick_next() 选出下一个待运行进程 next
     |-- 3. 若 next != NULL，调用 dequeue(next) 将其从就绪队列摘除；否则切换到 idleproc
-    +-- 4. 调用 proc_run(next) 完成页表与上下文切换
+    +-- 4. next->runs++；仅当 next != current 时调用 proc_run(next) 完成页表与上下文切换
 ```
 
 ### 3.2 功能的逐步实现
@@ -110,7 +110,7 @@ Lab 6 对调度子系统进行了面向对象式的重构：
 
 更新时钟中断处理（kern/trap/trap.c 的 interrupt_handler()）：在 IRQ_S_TIMER 分支中重新设置下一次时钟事件、递增时钟计数 ticks，并在 current != NULL 时调用 sched_class_proc_tick(current)，将时钟节拍统一转发给当前绑定的调度类，而不将具体调度算法写死在中断处理函数中。
 
-理解框架与算法契约（kern/schedule/sched.{h,c}）：梳理 sched_init()、wakeup_proc() 和 schedule() 的调用约定——例如 idleproc 不参与入队、pick_next 仅选取队首而不负责摘除（摘除动作由 schedule() 调用 dequeue 完成）、入队/出队均在关中断条件下执行等，为后续编写具体算法确立前置条件与不变量约束。
+理解框架与算法契约（kern/schedule/sched.{h,c}）：梳理 sched_init()、wakeup_proc() 和 schedule() 的调用约定——例如 idleproc 不参与入队、pick_next 按当前调度类的策略选出下一个进程且不负责摘除（如 RR 取队首、Stride 取 lab6_stride 最小者；摘除动作由 schedule() 调用 dequeue 完成）、入队/出队均在关中断条件下执行等，为后续编写具体算法确立前置条件与不变量约束。
 
 **阶段三：实现默认 Round Robin 调度算法（功能模块二）**
 
@@ -137,7 +137,7 @@ Lab 6 对调度子系统进行了面向对象式的重构：
 
 ## 四、实验内容与实现
 
-### 功能模块一：用户态系统调用功能
+### 功能模块一：调度器框架准备、进程控制块与时钟中断更新
 
 **负责人：2410699-张欣妍**
 
@@ -145,45 +145,396 @@ Lab 6 对调度子系统进行了面向对象式的重构：
 
 **需要实现/修改的函数：**
 
+```c
+// kern/process/proc.c
+static struct proc_struct *alloc_proc(void);
+
+// kern/trap/trap.c
+void interrupt_handler(struct trapframe *tf);
+```
 
 **功能说明：**
 
+本模块对应指导书的任务 1-1、1-2、1-3，功能修改只有两处：
+
+| 任务 | 位置 | 改动 |
+| --- | --- | --- |
+| 1-1 | `kern/process/proc.c` 的 `alloc_proc()`（130–155 行） | 在 lab5 字段之后补齐 lab6 的 6 个调度字段初值 |
+| 1-2 | `kern/trap/trap.c` 的 `interrupt_handler()`（108–135 行） | `IRQ_S_TIMER` 分支删除 `ticks % TICK_NUM` 写法，改为每 tick 调用 `sched_class_proc_tick(current)` |
+| 1-3 | 阅读 `kern/schedule/sched.h`、`sched.c`、`proc.h` 等 | 回答本节「任务 1-3」的六道理解题 |
+
+`alloc_proc()` 给刚 `kmalloc` 出来的 PCB 一个合法、确定的起点：新进程尚未被调度，不属于任何运行队列，但 RR 使用的 `run_link` 必须是合法空链表节点（自环），Stride 使用的 `lab6_run_pool` 必须是空斜堆节点（三个指针为 NULL）；`time_slice`、`lab6_stride`、`lab6_priority` 清零，交给调度类的 `enqueue` 和时间片记账去使用。`interrupt_handler()` 的 `IRQ_S_TIMER` 分支是时钟节拍入口：先重新挂下一次时钟事件（OpenSBI 的定时器每次只触发一个事件，不续期就停摆），再 `ticks++`，最后把节拍交给当前调度类的统一接口 `sched_class_proc_tick(current)`。它不写死 RR 或 Stride，也不在中断里直接切换进程；是否切换由 `trap()` 在返回用户态前按 `need_resched` 决定。
+
+**1. 任务 1-1：alloc_proc() 的 Lab6 字段初始化**
+
+**现状与思路。** 更新前，`alloc_proc()` 只初始化了 lab4/lab5 的字段；lab6 的六个调度字段仅靠 `memset(proc, 0, ...)` 变成 0。0 对指针/整数看起来“空”，但对链表节点不是合法空节点：`run_link.next/prev == NULL` 无法满足 `list_empty()` 的“自环”判断，第一次 `list_add`/`list_del_init` 会破坏链表。因此先完全保留原有初始化，再在 `if (proc != NULL)` 内、lab5 字段之后显式加入六个字段。
+
+| 字段 | 初值 | 含义 | 谁使用 | 不这样初始化的后果 |
+| --- | --- | --- | --- | --- |
+| `rq` | `NULL` | 进程当前所属的运行队列 | `enqueue` 时赋为 `rq`，`dequeue` 时清空 | 悬空指针，出队时改错队列 |
+| `run_link` | `list_init` 自环 | RR 运行队列链表节点 | `list_add_before` / `list_del_init` / `list_empty` | `next/prev` 为 NULL，入队、出队或断言失败 |
+| `time_slice` | `0` | 剩余时间片（tick） | `enqueue` 在 `time_slice == 0` 或 `time_slice > max_time_slice` 时重置为 `max_time_slice`，`proc_tick` 递减 | 初值不确定，可能永不轮转或刚开始就耗尽 |
+| `lab6_run_pool` | `skew_heap_init` 三指针 NULL | Stride 斜堆节点 | `skew_heap_insert/remove` | 野指针破坏斜堆 |
+| `lab6_stride` | `0` | Stride 已消费的调度权值 | `pick_next` 选最小者、再累加 pass | 随机大值会让新进程长期得不到调度 |
+| `lab6_priority` | `0` | 优先级；0 表示“未设置” | `lab6_set_priority` 归一、Stride 的 pass 计算 | 不能表达“未设置”，或 C 忘记兜底 0 时会除零 |
+
+**最终代码（`kern/process/proc.c:144–151`）：**
+
+```c
+        //lab6 function1-1 2410699 update alloc_proc
+        // 调度字段：新进程还没进入任何运行队列，也没被调度过
+        proc->rq = NULL;                        // 尚未挂到 run_queue
+        proc->time_slice = 0;                   // 由调度类的 enqueue 归一为 max_time_slice
+        list_init(&(proc->run_link));           // 空链表节点，可安全 list_add/list_del_init
+        skew_heap_init(&(proc->lab6_run_pool)); // 空斜堆节点，可直接 skew_heap_insert
+        proc->lab6_stride = 0;                  // Stride 初值（最小调度权）
+        proc->lab6_priority = 0;                // 0=未设置，由 lab6_set_priority / Stride 兜底归一
+```
+
+**边界处理：**
+
+- `kmalloc` 失败：`if (proc != NULL)` 不进入，返回 NULL，未碰任何全局状态。
+- `run_link`：`list_init` 把 next/prev 都指向自己；`schedule()` 每次出队用 `list_del_init` 又恢复自环，因此同一进程可以反复入队/出队。若仅靠 memset 的 NULL，`list_empty()` 不成立。
+- `lab6_run_pool`：`skew_heap_init` 把 parent/left/right 都置 NULL；入队前是一个确定空节点，不依赖 kmalloc 旧内存。
+- 为什么不把 `time_slice` 初值设为 `MAX_TIME_SLICE`：把时间片装满的职责在 `RR_enqueue`（`default_sched.c:32-35`：`time_slice == 0` 或 `time_slice > rq->max_time_slice` 时才重置为 `max_time_slice`；负数不会进入该重置分支）；初值 0 同时意味着新进程还没跑过，也保留中途 yield 进程的剩余时间片。
+- 为什么不把 `lab6_priority` 初值设为 1：0 表示“未设置”，内核线程直接以 0 创建；用户调用 `lab6_set_priority(0)` 时函数本身把它置 1（`proc.c:1037-1044`）；Stride 计算 pass 时要兜底，否则 `BIG_STRIDE / 0` 会除零。
+- 不入队：函数不调用 `sched_class_enqueue/wakeup_proc/schedule`，不写 `current`、不碰全局 `rq`。就绪入队统一由 `wakeup_proc()`（`sched.c:75-78`）和 `schedule()`（`sched.c:97-99`）负责；`sched_class_enqueue` 和 `sched_class_proc_tick` 对 `idleproc` 有专门的跳过/置标志处理（`sched.c:19,39-46`）。
+- `idleproc` 也走同一个 `alloc_proc()`，六个字段同样合法；随后 `proc_init()` 单独设置它的 pid、state、kstack、need_resched。
+
+**2. 任务 1-2：interrupt_handler() 的每 tick 派发**
+
+**Lab5 写法为什么不行。** 更新前时钟分支是 `if (ticks % TICK_NUM == 0) { assert(current); current->need_resched = 1; }`，每 100 tick（约 1 秒）才置一次重调度标记，从不调用调度类的 `proc_tick`。而 Lab6 的 `MAX_TIME_SLICE = 5`（`sched.h:8`），RR 的 `RR_proc_tick`（`default_sched.c:65-75`）每 tick 减 `time_slice`、减到 0 才置位。沿用 100 tick：① 若仍直接写 `need_resched`，`RR_proc_tick` 不会执行，`time_slice` 永远是 5；切到 Stride 后其 `proc_tick` 也不会按 tick 被调用。但不能据此说“Stride 的统计不更新”：标准 Stride 的 `lab6_stride` 累加发生在 `pick_next()`，每次真正调度仍会累加；而且 C 的 Stride 尚未实现，不能断言其统计行为；② 即使改成每 100 tick 调一次 `sched_class_proc_tick`，一个 5 tick 的时间片也要 500 tick（约 5 秒），而 `priority.c` 只观察 2000ms，看不到正常轮转。因此必须删除整个 `ticks % TICK_NUM` 块，每 tick 调用 `sched_class_proc_tick(current)`。
+
+**最终代码（`trap.c:114–126`）：**
+
+```c
+        case IRQ_S_TIMER:
+            // OpenSBI 一次只能设定一个时钟事件，必须每拍重新续期，否则只会收到一次中断
+            clock_set_next_event();
+            ticks++;
+
+            //lab6 function1-2 2410699 update interrupt_handler
+            // 每个 tick 都把节拍交给当前调度类：RR/Stride 的 proc_tick 负责 time_slice--，
+            // 耗尽时置 need_resched，由 trap() 返回用户态前的 schedule() 统一换人。
+            if (current != NULL) {
+                sched_class_proc_tick(current);
+            }
+
+            break;
+```
+
+**从时钟到切换的时序。** `clock_set_next_event()`（`clock.c:45`，`sbi_set_timer(get_cycles()+timebase)`，timebase=100000，10ms/tick）先续期 → `ticks++` → `if (current != NULL)` → `sched_class_proc_tick(current)`（`sched.c:37-47`）→ 非 idle 走 `sched_class->proc_tick(rq,proc)` → RR 的 `RR_proc_tick` 仅当 `time_slice > 0` 时把 `time_slice` 减 1，到 0 置 `current->need_resched = 1` → 中断返回 `trap()`（`trap.c:244-253`）检查到 `!in_kernel && need_resched` → `schedule()`。中断处理本身不做上下文切换。
+
+**边界处理：**
+
+| 边界 | 处理 | 说明 / 不处理的后果 |
+| --- | --- | --- |
+| `current == NULL` | `if (current != NULL)` 包住调用 | 启动早期不空指针解引用。`intr_enable` 在 `proc_init` 之后，但代码仍防御 |
+| `current == idleproc` | 仍调 `sched_class_proc_tick`，由框架 `sched.c:39-46` 直接 `need_resched=1` | 不把 idle 送进 `RR_proc_tick`，避免 `time_slice` 被减成负数 |
+| 当前是普通用户进程 | 每 tick 仅当 `time_slice > 0` 时 `time_slice--`，减到 0 置位；`trap()` 返回用户态前 `schedule()` | 形成 5 tick ≈ 50ms 的抢占周期 |
+| 当前陷入来自内核态（`in_kernel`） | 照常减时间片，但 `trap()` 只在 `!in_kernel` 时检查 `need_resched` | 内核线程不可抢占，在主动调度点让出 |
+| 定时器丢拍 | `clock_set_next_event()` 放在分支最前，无条件每 tick 续期 | 否则只会收到一次时钟中断，系统“静止” |
+| `sched_class` 尚未绑定 | 不在中断里判空；`sched_init()` 在 `init.c:40`，早于 `clock_init()/intr_enable()`（43–44 行） | 正常顺序不会发生；若调整启动顺序需同步检查 |
+| 调试打印 | `TICK_NUM` 宏与 `print_ticks()` 保留但不再调用 | `-DDEBUG_GRADE` 下调用 `print_ticks()` 会 `panic("EOT: kernel seems ok.")`，grade 直接失败 |
+| 中断里直接调度 | 分支只调 `sched_class_proc_tick`，不调 `schedule()/proc_run()/switch_to()` | 在中断栈上切走上文会破坏上下文 |
+| `ticks` 溢出 | `size_t`，单次实验不会溢出；`sys_gettime` 只看低位 | 长时间理论风险，本实验不处理 |
 
 #### 最终提示词
 
+以下是经过迭代优化后，最终用于实现本模块的两条提示词。
+
+##### 任务 1-1 prompt（alloc_proc）
+
+````markdown
+[PROMPT]
+任务：在 lab6 工程中，只修改 kern/process/proc.c 里 “//lab6 function1-1 YOUR CODE update alloc_proc” 标记所在的 alloc_proc()，为新建 PCB 补齐 lab6 调度字段的初始化。必须直接修改真实文件并落盘，不要只输出代码片段。
+
+操作要求：
+1) 保留 kmalloc、memset、state=PROC_UNINIT、pid=-1、pgdir=boot_pgdir_pa，以及 lab5 的 wait_state/cptr/yptr/optr 初始化，一行都不能删；
+2) 只在 if (proc != NULL) 内、lab5 字段之后追加 lab6 的 6 个字段初始化；
+3) 不得入队：不调用 sched_class_enqueue、list_add、wakeup_proc、schedule，不写 current、不碰全局 rq；
+4) 原有注释（包括 “//lab6 function1-1 YOUR CODE update alloc_proc” 占位行）保持原样、不要删除；在 6 项初始化前加一行 “//lab6 function1-1 2410699 update alloc_proc”，保留实验室要求的学号标记；
+5) 文件是 CRLF 换行，保持 4 空格缩进与中文注释风格；不要改本文件其他函数与 lab2~lab5 标记。
+
+[RELY]
+1) struct proc_struct（kern/process/proc.h:43-68）调度字段：
+   struct run_queue *rq; list_entry_t run_link; int time_slice;
+   skew_heap_entry_t lab6_run_pool; uint32_t lab6_stride; uint32_t lab6_priority;
+2) struct run_queue（kern/schedule/sched.h:40-47）：run_list、proc_num、max_time_slice、lab6_run_pool；MAX_TIME_SLICE=5（sched.h:8）。
+3) list.h：list_init(list_entry_t *le) 令 le->next=le->prev=le；list_add/list_add_before/list_del_init 都要求节点已初始化。
+4) skew_heap.h：skew_heap_init(skew_heap_entry_t *a) 置 a->left=a->right=a->parent=NULL；skew_heap_insert 内部会再次 init，但入队前节点必须是确定值。
+5) alloc_proc 已 memset 整个 PCB；但 run_link 的零值（next/prev=NULL）不是合法空链表，必须 list_init。
+6) 调度约定：RR_enqueue（default_sched.c:27-38）在 proc->time_slice == 0 或 proc->time_slice > rq->max_time_slice 时把 proc->time_slice 重置为 rq->max_time_slice（负数不会进入该重置分支）；lab6_set_priority(0) 会把当前进程的 lab6_priority 置为 1（proc.c:1037-1044），0 在 PCB 中保留“尚未设置”的语义。Stride 的优先级归一和 pass 计算由成员 C 实现，不在本函数里提前改成 1。
+7) 调用方：proc_init()（proc.c:1048+）先用 alloc_proc 造 idleproc，kernel_thread→do_fork 再为每个新进程调用；返回后由 set_links 挂 proc_list、由 hash_proc 挂 hash_list，调度字段在此之前必须已是合法空值。
+
+[GUARANTEE]
+- 签名不变：static struct proc_struct *alloc_proc(void)；kmalloc 失败返回 NULL。
+- 必须且只能新增这 6 项初始化（顺序不限，可各配一句中文注释）：
+  proc->rq = NULL;
+  proc->time_slice = 0;
+  list_init(&(proc->run_link));
+  skew_heap_init(&(proc->lab6_run_pool));
+  proc->lab6_stride = 0;
+  proc->lab6_priority = 0;
+- 不得把 time_slice 设成 MAX_TIME_SLICE（会让 enqueue 的归一逻辑失效）；不得把 lab6_priority 设成 1（初值表示“未设置”，由 lab6_set_priority 归一）。
+- 不得用 memset 代替 list_init，不得把 run_link 置 NULL，不得调用任何队列操作。
+
+[SPECIFICATION]
+## alloc_proc（lab6 增补）
+Pre: 任意上下文可调用；不要求 sched_init 已完成（alloc_proc 不得依赖 rq）。
+Post: 返回 PCB 处于 PROC_UNINIT；六个调度字段满足：
+  rq == NULL；run_link 自环空链表；time_slice == 0；lab6_run_pool 三指针 NULL；lab6_stride == 0；lab6_priority == 0。
+Cases:
+  Case 1 kmalloc 失败 → 返回 NULL，不修改任何全局变量。
+  Case 2 成功 → 只初始化本 PCB；不入队、不增加 nr_process（由 set_links 负责）。
+  Case 3 idleproc（pid 0）也走本函数 → 字段同样合法；idleproc 不参与入队，但每 tick 会被 sched_class_proc_tick 置 need_resched。
+  Case 4 进程被回收前可能多次 enqueue/dequeue → run_link 必须能被 list_del_init 反复使用（自环初值满足）。
+Requirements: 先 memset，再基础字段，再 lab5 字段，最后 lab6 字段；不得提前把进程加入运行队列。
+验收：
+  a) make 编译无 warning/error；
+  b) gdb 在 alloc_proc 的 return 处 p *proc，六个字段符合上表；
+  c) make qemu 后 priority 能正常 fork/切换/退出，无 list 相关 panic。
+````
+
+##### 任务 1-2 prompt（interrupt_handler）
+
+````markdown
+[PROMPT]
+任务：只修改 kern/trap/trap.c 的 interrupt_handler() 中 IRQ_S_TIMER 分支（标记 “//lab6 function1-2 YOUR CODE update interrupt_handler” 所在文件），把 lab5 的“每 TICK_NUM=100 个 tick 置一次 current->need_resched”改为“每个 tick 把节拍交给当前调度类”。必须直接修改真实文件。
+
+操作要求：
+1) 保留 clock_set_next_event() 与 ticks++（顺序：续期 → 计数 → 派发）；
+2) 删除 ticks % TICK_NUM 的 if 块及其中的 assert/need_resched 赋值和只解释旧逻辑的注释，不得调用 print_ticks；保留分支入口处已有的 OpenSBI 续期说明；
+3) 在 current != NULL 时调用 sched_class_proc_tick(current)；
+4) 不调用 schedule()/proc_run()/switch_to()，不直接写 current->need_resched，不在本函数里出现 RR/Stride 的 time_slice/stride 细节；
+5) 保留 IRQ_S_SOFT、default 分支与 exception_handler 全部逻辑；保留 lab3/lab5 标记行以及与本次修改无关的历史注释；
+6) 原有注释（包括 “//lab6 function1-2 YOUR CODE update interrupt_handler” 占位行）保持原样、不要删除；在派发代码前加一行 “//lab6 function1-2 2410699 update interrupt_handler”，保留实验室要求的学号标记；文件 CRLF，风格不变。
+
+[RELY]
+1) trap.c 已 #include <sched.h>（第 15 行）；sched.h:52 声明 void sched_class_proc_tick(struct proc_struct *proc)；
+   sched.c:37-47 实现：proc != idleproc 时转 sched_class->proc_tick(rq, proc)，否则 proc->need_resched = 1。
+2) clock.c：volatile size_t ticks（第 7 行）；timebase=100000（第 28 行）→ 10ms/tick；clock_set_next_event()=sbi_set_timer(get_cycles()+timebase)（第 45 行）；OpenSBI 只挂一个定时事件，必须每拍续期。
+3) libs/riscv.h:161 IRQ_S_TIMER=5；trap.c:111 已把 cause 最高位剥离。
+4) proc.h:78 extern struct proc_struct *current；proc_init 之前 current==NULL，但 intr_enable 在 proc_init 之后（init.c:40-44），仍要判空防御。
+5) MAX_TIME_SLICE=5（sched.h:8）→ 每个进程连续最多 5 tick≈50ms；RR_proc_tick（default_sched.c:65-75）每 tick 把 time_slice 减 1，减到 0 置 need_resched=1。Stride 的 proc_tick 由成员 C 实现，接口语义相同。
+6) trap()（trap.c:226-255）只在 !in_kernel 时检查 need_resched 并调用 schedule()；内核线程在主动调度点让出。
+7) 评分构建带 -DDEBUG_GRADE，print_ticks() 被调用会 panic("EOT: kernel seems ok.")，所以不能恢复 lab3 的“100 ticks 打印/关机”。
+
+[GUARANTEE]
+- 只改 IRQ_S_TIMER 分支；IRQ_S_SOFT/default/exception_handler 不动。
+- 分支固定为：
+      clock_set_next_event();
+      ticks++;
+      if (current != NULL) {
+          sched_class_proc_tick(current);
+      }
+      break;
+- 不得在分支中调用 schedule()、不得直接置 need_resched、不得修改 tf 或 current。
+- 不得保留任何 ticks % TICK_NUM 逻辑；不得把 sched_class_proc_tick 放进 if (ticks % TICK_NUM == 0)。
+- TICK_NUM 宏与 print_ticks() 可以保留（未被调用），不得删除以免影响其他构建。
+
+[SPECIFICATION]
+## interrupt_handler / IRQ_S_TIMER
+Pre: 时钟中断在 S 态进入；tf->cause 已剥离最高位等于 IRQ_S_TIMER；current 可能为 NULL。
+Post: 下一次时钟事件已挂好；ticks 加 1；current 非空时当前调度类的 proc_tick 已被调用（时间片减 1，必要时 need_resched 置 1）；中断返回后由 trap() 在返回用户态前决定是否 schedule()。
+Cases:
+  Case 1 current == NULL → 只续期+计数，不派发（不得空指针解引用）。
+  Case 2 current == idleproc → sched_class_proc_tick 内部置 need_resched=1，cpu_idle 随即 schedule。
+  Case 3 current 是用户进程 → 每 tick time_slice-1；到 0 置 need_resched；trap() 返回用户态前调用 schedule()。
+  Case 4 current 是内核线程（in_kernel）→ 同样计 tick，但 trap() 不做调度检查；由内核线程主动 schedule。
+Requirements: 续期必须在最前（否则丢拍后可能再也收不到中断）；不得在中断上下文直接切换进程；不得把“置 need_resched”写死在本函数，否则切换成 Stride 后 time_slice/stride 都不更新。
+验收：
+  a) make 编译通过；
+  b) gdb 断 sched_class_proc_tick，连续 c 看到同一进程 time_slice 5→4→3→2→1→0、随后 need_resched=1 并换人；
+  c) make qemu 的 priority 中 children 能持续轮转，ticks 持续增长；
+  d) make grade 不因时钟停摆超时。
+````
 
 #### 实现迭代过程
 
-本模块共经历 3 轮主要迭代。
+本模块的实现经历了 2 次迭代，过程如下：
 
-##### 第一次迭代
-
-**遇到的问题：**
-
-
-**问题解决策略：**
-
-
-
-##### 第二次迭代
+##### 第一次迭代：`alloc_proc` 的 6 项初始化写到了 `if (proc != NULL)` 外面
 
 **遇到的问题：**
 
+第一次把 lab6 的 6 项初始化放进 `alloc_proc()` 时，`if (proc != NULL)` 的右大括号被提前写在了 lab5 字段之后，六项初始化落在 `if` 外面、`return` 之前。此时 `proc` 的类型仍是 `struct proc_struct *`，所以**编译器不会报错**；但 `kmalloc` 失败返回 NULL 时，这六行会通过空指针写 PCB，触发内核态 store page fault 并 panic，也违反了“kmalloc 失败时返回 NULL、不碰全局状态”的规格。这是一个正常运行和编译都发现不了、只在失败路径才暴露的边界错误。
 
 **问题解决策略：**
 
+把 6 项初始化移回 `if (proc != NULL)` 内、lab5 的 `cptr/yptr/optr` 初始化之后，保持 8 空格缩进；确认右大括号在六项初始化之后、`return proc;` 在 `if` 外。提示词上把“只在 `if (proc != NULL)` 内、lab5 字段之后追加”写成 [GUARANTEE] 的硬约束，并在 [SPECIFICATION] 中单列 `Case 1 kmalloc 失败 → 返回 NULL，不修改任何全局变量`，用边界用例而不仅是编译来验收。
 
-##### 第三次迭代
+##### 第二次迭代：框架 `kmalloc.c` 的 `-Wint-conversion` 阻断编译
 
 **遇到的问题：**
 
+位置改对后执行 `make clean && make -j4`，编译停在：
 
+```text
+kern/mm/kmalloc.c:92:29: error: passing argument 1 of 'kva2page' makes pointer from integer without a cast [-Wint-conversion]
+```
+
+`__slob_free_pages(unsigned long kva, int order)` 把 `unsigned long` 直接传给形参为 `void *` 的 `kva2page`，GCC 把该警告当成 error，整棵代码树停在编译阶段，走不到链接。这是 Lab6 骨架自带的前序遗留/构建兼容问题，不是本次两处功能代码的错误。
 
 **问题解决策略：**
 
+在 `kern/mm/kmalloc.c:92` 把调用改为 `free_pages(kva2page((void *)kva), 1 << order);`，只做显式 `(void *)` 转换，不改变分配/释放逻辑，也不屏蔽警告。报告和提交中把它单列为“框架构建兼容性修复”，不计入模块一的功能实现。修复后编译可以走到 `ld`，此时唯一的错误是 `undefined reference to 'default_sched_class'`，原因是当时 B 的 `default_sched.c` 尚未交付，不是本模块的问题。`interrupt_handler()` 的改动没有出现返工。
 
+**最终结果：**
 
+经过 2 次迭代，本模块最终：
 
+- 编译、链接通过（仅 `user/testbss.c:29` 故意越界写 BSS 的告警）；
+- `make qemu` 在默认 RR 下输出 `sched class: RR_scheduler`、`sched result: 1 1 1 1 1`，`priority` 正常轮转并退出（实测结果与截图见第五节）；
+- `alloc_proc()` 的六项初始化在 `if (proc != NULL)` 内，`interrupt_handler()` 每 tick 调用 `sched_class_proc_tick(current)`，满足两条提示词中的 SPEC。
+
+**关键改进点总结：**
+
+1. 编译通过不等于边界正确：`kmalloc` 失败路径不会出现在正常运行和注入测试里，必须把 `if (proc != NULL)`、失败返回等写进 [GUARANTEE]/[SPECIFICATION] 的 Case，并由人工审查。
+2. 区分“本模块功能错误”和“框架构建兼容性修复”：后者单独记录、单独说明，不能混进 `alloc_proc()`/`interrupt_handler()` 的实现，也不能为它改动验收标准。
+3. 中断分支只负责把节拍交给 `sched_class_proc_tick(current)`，不直接置 `need_resched`、不调用 `schedule()`；改动保持最小，无需返工。
+
+#### 任务 1-3：调度器框架理解
+
+##### 1. `struct sched_class` 的每个函数指针
+
+| 成员                    | 作用                                    | 调用时机                                                                                                                                                           |
+| --------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                | 调度类名字，用于打印和测试识别                       | `sched_init()` 末尾 `cprintf("sched class: %s\n", sched_class->name)`（`sched.c:62`）；`tools/test_lab6.c` 断言 RR 为 `"RR_scheduler"`、Stride 为 `"stride_scheduler"`   |
+| `init(rq)`            | 初始化运行队列                               | `sched_init()` 设好 `rq->max_time_slice` 后调用 `sched_class->init(rq)`（`sched.c:60`）；RR_init 再保证 `run_list` 自环、`proc_num=0`、`max_time_slice=MAX_TIME_SLICE`        |
+| `enqueue(rq, proc)`   | 把就绪进程挂入就绪队列                           | `sched_class_enqueue` 包装：`wakeup_proc()` 唤醒非 current 进程时（`sched.c:75-78`）；`schedule()` 中 current 仍 RUNNABLE 时（`sched.c:97-99`）；包装对 `idleproc` 跳过（`sched.c:19`） |
+| `dequeue(rq, proc)`   | 把进程从就绪队列摘除                            | `schedule()` 调用 `pick_next()` 得到非空 `next` 后紧接着调用（`sched.c:102-105`）                                                                                            |
+| `pick_next(rq)`       | 按算法选下一个就绪进程，只看不摘；空队列返回 NULL           | `schedule()`（`sched.c:102`）；返回 NULL 时框架回退 `idleproc`（`sched.c:106-109`）                                                                                        |
+| `proc_tick(rq, proc)` | 处理一次时钟节拍：更新时间片/步长，必要时置 `need_resched` | 每 tick 的 `sched_class_proc_tick()` 中，`proc != idleproc` 时调用（`sched.c:39-42`）；由 `IRQ_S_TIMER` 驱动                                                                |
+
+**为什么用函数指针而不是固定调度函数：** ① 策略与机制分离——`schedule()` 只依赖这五个操作，不再出现任何算法细节，新增算法不用改核心调度流程；② 运行期可绑定——`sched_class` 是一个全局指针，`sched_init()` 赋一次即可，B 的 Challenge 还加了编译期 `sched_class_override` 供对比实验；③ C 没有虚函数，函数指针表就是 ucore 的“接口/虚表”，模拟面向对象多态；④ 便于扩展与测试——RR、Stride 等不同调度类可同时存在，`test_lab6.c` 能直接对每个类实例化测试，`sched.h:31-37` 的注释还预留了 SMP 的 `load_balance/get_proc` 接口。
+
+##### 2. lab5 与 lab6 的 `struct run_queue`
+
+对照实验5工作区源码核实：**lab5 没有 `struct run_queue`，也没有 `struct sched_class`**；实验5的 `sched.h` 只声明了 `schedule()` 和 `wakeup_proc()`，没有 `sched_init()`，`init.c` 也不调用 `sched_init()`；实验5的 PCB 中调度相关只有 `need_resched`，没有 `rq/run_link/time_slice/lab6_*`。
+
+| 对比项 | lab5（实验5工作区源码） | lab6（当前工作区） |
+| --- | --- | --- |
+| 运行队列结构 | 无 `run_queue`，可运行进程都在 `proc_list` 中 | `sched.h:40-47`：`run_list`、`proc_num`、`max_time_slice`、`lab6_run_pool` |
+| 就绪集合的组织 | `proc_list` 按创建顺序串起，`schedule()` 从 current 的下一个开始扫链表，找第一个 PROC_RUNNABLE | 有独立的运行队列，进程经 `enqueue` 才进入队；`proc_list` 仍保留，但不再用于选下一个进程 |
+| PCB 调度字段 | 只有 `need_resched` | 新增 `rq`、`run_link`、`time_slice`、`lab6_run_pool`、`lab6_stride`、`lab6_priority`（`proc.h:62-67`） |
+| 就绪容器 | 单链表（`proc_list`） | 同时预留两种：链表 `run_list`（RR 等）与斜堆根 `lab6_run_pool`（Stride） |
+
+**为什么 lab6 的运行队列要同时支持链表和斜堆：** RR 需要 FIFO 顺序——`run_list` 是带哨兵头的双向循环链表，入队尾插、取队首、出队删除都是 O(1)，`pick_next` 只看队首不摘除；Stride 需要按 `lab6_stride` 找最小者——用斜堆优先队列，取最小是 O(1)，插入/删除是 O(log n)，而 `lab6_stride` 在选中进程时还要累加。两种结构存在同一个 `run_queue` 和同一个 PCB 中（`run_link` 与 `lab6_run_pool` 是两个独立的节点），任一时刻只有当前绑定的调度类使用其中一个；这样切换算法不必修改 `run_queue`/`proc_struct` 的定义，框架也不用为每个算法单独改结构。
+
+##### 3. `sched_init()`、`wakeup_proc()`、`schedule()` 的 lab6 变化
+
+| 函数 | lab5（实验5源码） | lab6（当前 `sched.c`） | 为什么改 |
+| --- | --- | --- | --- |
+| `sched_init` | 实验5没有该函数 | `sched.c:51-63`：初始化 `timer_list`；`sched_class = &default_sched_class`（55 行）；再经 `sched_class_override()`（57 行，无宏时原样返回）；`rq = &__rq`；`rq->max_time_slice = MAX_TIME_SLICE`；调用 `sched_class->init(rq)`；打印类名 | 把“用哪个算法”变成可替换的调度类指针，并由 init 回调初始化该算法自己的运行队列 |
+| `wakeup_proc` | `sched.c:37-54`：只在关中断下把非 RUNNABLE 的进程置为 RUNNABLE、清 `wait_state`，不入任何队列 | `sched.c:65-86`：状态和 wait_state 处理相同，另外在 `proc != current` 时调用 `sched_class_enqueue(proc)`（75-78 行） | lab6 的 `schedule()` 只看运行队列，不再扫描 `proc_list`；被唤醒的进程必须入队才能被 `pick_next` 选中 |
+| `schedule` | `sched.c:66-112`：清 `need_resched`，从 `proc_list` 中 current 的下一个开始循环找第一个 RUNNABLE，找不到选 `idleproc`，`next->runs++`，`next != current` 则 `proc_run(next)` | `sched.c:89-117`：清 `need_resched`；若 current 仍 RUNNABLE 则 `sched_class_enqueue(current)`（idleproc 由包装跳过）；`next = sched_class_pick_next()`；非空则 `sched_class_dequeue(next)`，为空则 `next = idleproc`；`next->runs++`；`next != current` 时 `proc_run(next)` | 通用框架只负责状态检查、入队/选人/摘除/切换的固定流程，不再知道具体算法 |
+
+**解耦点：** `schedule()` 里没有任何 `time_slice`、`stride`、链表或斜堆判断，具体策略全部下沉到 `sched_class` 的五个回调。若只保留 lab5 的 `schedule()`，`default_sched_class` 的队列根本用不上，RR/Stride 不生效；若只改 `schedule()` 不改 `wakeup_proc()`，被唤醒的进程没有进入运行队列，永远不会被选中，`wait/sleep` 后可能睡下去就醒不来。两者必须一起改，才能实现“就绪态 = 在运行队列里”。
+
+##### 4. 从内核启动到调度器初始化完成的完整流程
+
+```text
+kern_init()                                      (init.c:19)
+  → cons_init() → dtb_init() → pmm_init()
+  → pic_init() → idt_init() → vmm_init()
+  → sched_init()                                 (init.c:40 → sched.c:51-63)
+       list_init(&timer_list)
+       sched_class = &default_sched_class       // 链接期确定的符号，运行期赋给全局指针
+       sched_class = sched_class_override(sched_class)  // 无 USE_SCHED_* 宏时原样返回
+       rq = &__rq
+       rq->max_time_slice = MAX_TIME_SLICE      // 5
+       sched_class->init(rq)                    // RR_init: run_list 自环、proc_num=0、max_time_slice=5
+       cprintf("sched class: %s\n", sched_class->name)
+  → proc_init()                                  (init.c:41 → proc.c:1048-1083)
+       alloc_proc() → idleproc (pid 0)：state=PROC_RUNNABLE, need_resched=1
+       current = idleproc
+       kernel_thread(init_main) → do_fork → alloc_proc() → initproc (pid 1)
+  → clock_init()                                 (init.c:43 → clock.c:34-43)
+       set_csr(sie, MIP_STIP); clock_set_next_event(); ticks = 0
+  → intr_enable()                                (init.c:44)  // 此后才可能接收时钟中断
+  → cpu_idle() → 发现 need_resched → schedule() → proc_run(next) → switch_to(...)
+```
+
+**`default_sched_class` 如何与框架关联：** B 在 `default_sched.c:77-84` 定义并初始化 `struct sched_class default_sched_class = { .name="RR_scheduler", .init=RR_init, ... }`；`default_sched.h:6` 用 `extern` 声明；`sched.c:7` 包含该头文件；`sched_init()` 在第 55 行取它的地址赋给文件内的静态全局 `sched_class` 指针。之后 `sched_class_enqueue/dequeue/pick_next` 等包装（`sched.c:16-35`）和 `sched_class_proc_tick` 都通过这个指针间接调用到 RR 的函数。B 的 `sched_class_override()`（`other_sched.c:271-288`）在指定了 `USE_SCHED_*` 宏时返回其他调度类的地址，否则仍返回传入的默认指针。
+
+##### 5. 进程调度流程图与 `need_resched`
+
+下图以**时钟中断触发的调度路径**为主线，按当前默认的 RR 调度类标注；同时画出 `idleproc` 返回后由 `cpu_idle()` 调度的分支和内核态返回路径。`do_wait()/do_exit()/lock()` 等主动调度点不经过时钟中断，属于图外的另一类入口。
+
+```mermaid
+flowchart TD
+    A["时钟中断 IRQ_S_TIMER：trap → trap_dispatch → interrupt_handler"] --> B["clock_set_next_event(); ticks++"]
+    B --> C{"current != NULL ?"}
+    C -->|否| T0["trap() 直接返回（不检查调度）"]
+    C -->|是| D["sched_class_proc_tick(current)"]
+    D --> E{"current == idleproc ?"}
+    E -->|是| F["idleproc：current->need_resched = 1（不减 time_slice）"]
+    E -->|否| G["sched_class->proc_tick(rq, current)（以 RR 为例）"]
+    G --> H["RR_proc_tick：time_slice > 0 才减 1；time_slice == 0 时 need_resched = 1"]
+    H --> K["trap_dispatch 返回 trap()"]
+    F --> K
+    K --> L{"in_kernel ?（陷入前是否内核态）"}
+    L -->|否：返回用户态前| PE{"current->flags 含 PF_EXITING ?"}
+    PE -->|是| EX["do_exit(-E_KILLED)"]
+    PE -->|否| NR{"current->need_resched ?"}
+    NR -->|否| TU["恢复现场，sret 回用户态"]
+    NR -->|是| M["schedule()"]
+    L -->|是：内核态陷入| TK["trap() 跳过内部调度检查，恢复现场回到内核执行点"]
+    TK --> IDLE["若原执行点是 cpu_idle 循环：看到 current->need_resched == 1 → schedule()"]
+    IDLE --> M
+    M --> N["local_intr_save()：关中断"]
+    N --> O["current->need_resched = 0"]
+    O --> P{"current->state == PROC_RUNNABLE ?"}
+    P -->|是| P1["sched_class_enqueue(current)（idleproc 会被包装跳过）"]
+    P -->|否| Q["next = sched_class_pick_next()"]
+    P1 --> Q
+    Q --> S{"next != NULL ?"}
+    S -->|是| T["sched_class_dequeue(next)"]
+    S -->|否| U["next = idleproc"]
+    T --> V["next->runs++"]
+    U --> V
+    V --> W{"next != current ?"}
+    W -->|是| X["proc_run(next)：写 satp、flush_tlb、switch_to"]
+    W -->|否| Z["local_intr_restore()；schedule() 返回调用点"]
+    X --> Z
+```
+
+调用顺序（普通用户进程、时钟耗尽时间片的情形）：
+
+```text
+时钟中断（从用户态陷入）
+  → trap → trap_dispatch → interrupt_handler(IRQ_S_TIMER)
+  → clock_set_next_event(); ticks++
+  → current != NULL → sched_class_proc_tick(current)
+       → current != idleproc → sched_class->proc_tick(rq, current)
+            → RR_proc_tick: time_slice--，减到 0 则 need_resched = 1
+  → 返回 trap()：!in_kernel → PF_EXITING 检查（否）→ need_resched == 1
+  → schedule()
+       → local_intr_save()
+       → current->need_resched = 0
+       → current 仍 RUNNABLE → sched_class_enqueue(current)
+       → next = sched_class_pick_next()
+       → next 非空 → sched_class_dequeue(next)；next 为空 → next = idleproc
+       → next->runs++
+       → next != current → proc_run(next)：写 satp、flush_tlb、switch_to
+       → 被切回时 local_intr_restore()；返回调用点
+```
+
+**两条容易漏掉的分支：** ① `current == idleproc` 时，`sched_class_proc_tick()` 直接给 idleproc 置 `need_resched=1`，不会调用 `proc_tick`；由于时钟中断发生在内核态（`in_kernel == true`），`trap()` 不在内部调度，返回 `cpu_idle()` 的循环后才由 `cpu_idle()` 调用 `schedule()`（`proc.c:114-123`）。② 其他内核线程在时钟中断返回时同样不在 `trap()` 里被抢占，只能在主动调度点调用 `schedule()`；`do_wait()/do_exit()/lock()` 等也直接调用 `schedule()`，不经过本图的时钟中断路径。
+
+**`need_resched` 在调度过程中的作用：** ① **延迟调度**——时钟中断上下文只置标志，不在中断里切栈；对从用户态陷入的路径，`trap()` 在返回用户态前检查 `!in_kernel && current->need_resched`，满足才调用 `schedule()`。② **合并请求**——一个 tick 内多次置位只触发一次调度，`schedule()` 进入临界区后立刻把 `current->need_resched` 清零（`sched.c:95`）。③ **被动抢占与主动让出共用入口**——时钟耗尽由 `proc_tick`（或 idle 分支）置位，`do_yield()` 设置 `need_resched=1` 后也在返回用户态前的 `trap()` 中触发调度；`do_wait()/do_exit()/lock()` 等阻塞或主动让出路径则直接调用 `schedule()`，不需要先置该位。④ **限定可抢占点**——`trap()` 只在 `!in_kernel` 时检查 `need_resched`，内核线程不会被时钟中断直接抢走，只能在主动调用 `schedule()` 的地方让出。`wakeup_proc()` 本身不置 `need_resched`，所以 RR 不会因唤醒而立即抢占。
+
+##### 6. 添加新调度算法 / 切换到 Stride 要改什么
+
+以新增并切换到 Stride 为例：
+
+1. 在 `kern/schedule/default_sched_stride.c` 实现 `proc_stride_comp_f` 及 `stride_init/enqueue/dequeue/pick_next/proc_tick` 五个接口，并定义 `struct sched_class stride_sched_class`（`.name = "stride_scheduler"`）。`default_sched.h:7` 已有 `extern struct sched_class stride_sched_class;`。
+2. `Makefile` 的 `KSRCDIR` 已包含 `kern/schedule`（第 156 行），该目录下的 `.c` 由 `listf_cc` 自动收集参与编译，新文件不需要改 Makefile。
+3. 让调度框架的绑定指向它：当前 `sched.c:55-57` 先取 `&default_sched_class` 再调用 `sched_class_override()`；`other_sched.c:271-288` 在定义 `USE_SCHED_STRIDE` 时返回 `&stride_sched_class`（FIFO/SJF/PRIO/MLFQ/RR 同理，用 `make DEFS+=-DUSE_SCHED_STRIDE` 这类方式选择）；默认（未定义任何 `USE_SCHED_*`）仍返回 RR。如果最终提交要求默认运行 Stride，则需把默认绑定改为 `&stride_sched_class`。
+4. `run_queue`、`proc_struct` 的字段已预留好（`lab6_run_pool/lab6_stride/lab6_priority/time_slice`），不需要改结构体；`schedule()/wakeup_proc()/sched_class_proc_tick()/trap.c` 全部不用动，具体算法只填五个回调。
+
+**为什么这种设计便于切换算法：** ① 单一绑定处——用哪个算法只由 `sched_init()` 里的 `sched_class` 指针决定，Challenge 的编译期标志也只是在绑定前选择一下；② 接口固定——五个函数签名由 `struct sched_class` 规定，编译器帮查错；③ 数据结构预留——PCB 和 `run_queue` 同时有链表与斜堆所需字段，算法只填实现；④ 可共存、可单测——RR 与 Stride 可同时链接，`test_lab6.c` 分别直接调用两个调度类；运行时切换只影响选择的类，调度主流程一行不改。
 
 ### 功能模块二：Round Robin 调度算法
 
@@ -732,19 +1083,29 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 
 ## 五、测试与验证
 
-### 5.1 测试执行与结果 
+### 5.1 测试执行与结果
 
+**模块一（成员 A）RR 验证细节：** 在 WSL 下执行 `make clean && make -j4`，编译、链接通过；仅有 `user/testbss.c:29` 的数组越界告警，这是该测试用例故意越界写 BSS，不是错误。`make qemu` 默认调度类输出 `sched class: RR_scheduler`。`priority` 的 5 个子进程（优先级依次设为 1~5）运行约 2010ms 后结果如下：
+
+| pid | acc | time(ms) |
+| --- | --- | --- |
+| 3 | 808000 | 2010 |
+| 4 | 852000 | 2010 |
+| 5 | 776000 | 2010 |
+| 6 | 820000 | 2010 |
+| 7 | 808000 | 2010 |
+
+主进程输出 `sched result: 1 1 1 1 1`，五个子进程的 `acc` 在 776000~852000 之间、均值 812800，虽优先级不同但获得的 CPU 时间基本均等（各进程相对均值偏差约 ±5%），说明 `RR_proc_tick` 每 tick 的时间片递减和轮转已经生效；最后正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，末尾 `initproc exit.` 的 panic 是正常收尾。
 
 ### 5.2 关键测试截图展示
 
+**1. 模块一：默认 RR 下 priority 测试（成员 A）：**
 
-![hello 测试](images/qemu_hello1.png)
+![RR priority QEMU 输出（一）：启动到 priority 就绪，可见 sched class: RR_scheduler](images/lab6_priority_rr_1.png)
 
-这个是占位符，用来提示mardown的图片格式和写法，正式写时应删除
+![RR priority QEMU 输出（二）：priority 的完整输出，可见 sched result: 1 1 1 1 1 与正常收尾](images/lab6_priority_rr_2.png)
 
-
-
-
+注：以上为默认 RR 下的 QEMU 验证；完整 `make grade` 的 60/60、Stride 调度现象与对应截图需等成员 C 完成 Stride 后再补。
 
 ## 六、实验总结与收获
 
@@ -758,10 +1119,10 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 | 时钟中断驱动与抢占机制 | 对应周期性时钟中断触发时间片更新与抢占的原理：在 `trap.c` 的 `IRQ_S_TIMER` 分支中调用 `sched_class_proc_tick(current)`，递减 `time_slice` 并在耗尽时置位 `need_resched = 1`，随后在中断返回前调用 `schedule()` 完成进程切换。 |
 | 时间片轮转调度（RR） | 对应分时系统的公平轮转策略：在 `default_sched.c` 中通过带哨兵头的循环双向链表实现先进先出轮转，设置 `MAX_TIME_SLICE = 5`（约 50ms），保证各进程响应时间有上界且不会饥饿，直观体现了“响应时间”与“上下文切换开销”的折中。 |
 | 比例份额调度（Stride Scheduling） | 对应按权重/优先级比例分配 CPU 资源的确定性公平调度算法：在 `default_sched_stride.c` 中利用斜堆（`libs/skew_heap.h`）实现 $O(\log N)$ 的最小 `stride` 选择，按 `BIG_STRIDE / priority` 累加步长，并通过有符号差值比较解决无符号整数溢出问题，使各进程获得的 CPU 时间与优先级成正比。 |
-| 先来先服务（FIFO）与| 在 Challenge 1 中实现非抢占式 FIFO 调度，并通过“长作业先于短作业提交”的基准场景定量复现了原理中的护航效应（Convoy Effect）：长作业阻塞后续所有短作业，导致平均周转时间与平均响应时间显著恶化。 |
+| 先来先服务（FIFO）与护航效应| 在 Challenge 1 中实现非抢占式 FIFO 调度，并通过“长作业先于短作业提交”的基准场景定量复现了原理中的护航效应（Convoy Effect）：长作业阻塞后续所有短作业，导致平均周转时间与平均响应时间显著恶化。 |
 | 短作业优先（SJF） | 在 Challenge 1 中通过进程主动声明预估长度实现非抢占式 SJF，定量验证了原理结论：在批处理场景下能够取得最低的平均周转时间和平均等待时间，但依赖作业长度先验信息且容易推迟长作业。 |
 | 多级反馈队列（MLFQ） | 在 Challenge 1 中实现了 3 层队列（时间片分别为 2 / 4 / 8 tick）的 MLFQ：新进程入最高层、耗尽时间片降级、主动让出保持层级，并引入每 100 tick 的全局优先级提升（Priority Boost）防止饥饿，体现了无需先验知识即可兼顾交互响应与长作业吞吐的自适应调度思想。 |
----
+
 
 #### 2. OS 原理中重要、但本实验没有对应上的知识点
 
@@ -791,6 +1152,7 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 
 **成员 A（张欣妍 2410699）：**
 
+这次最大的体会是先把调度框架的契约读清楚，再把约束写进提示词：`alloc_proc` 不能只靠 `memset`，必须显式 `list_init`/`skew_heap_init`；时钟中断要把节拍交给 `sched_class_proc_tick(current)`，不能沿用 100 tick，也不能直接置 `need_resched` 或调用 `schedule()`。用 [RELY] 给出真实字段与调用链、用 [GUARANTEE] 写禁止项、用 [SPECIFICATION] 写清边界与可执行验收，能明显减少 AI 生成“看起来能跑但不合框架”的代码；同时严格不改 B/C 的文件，保留原始占位标记并在实现处标注学号，收尾逐项核对标记位置、边界条件与注释归属，保证多人合并时边界清晰。
 
 **成员 B（李烁菲2411433）：**
 在本次 AI 协作开发过程中，我体会到高质量的提示词要建立在“先读懂真实工程约束”的基础上：编写提示词前先梳理 `sched.c`、`proc.c` 与 `tools/test_lab6.c` 的调用契约，将清零初始化、`list_del_init` 自环复位、`yield` 保留剩余时间片等边界拆解为明确的 `[RELY]` 与 `[SPECIFICATION]`，使核心调度模块得以一次性通过编译与 `make grade`。同时，在多人协作中通过提示词严格限定可修改的文件范围与禁止改动公共结构体，有效避免了代码合入冲突；而在 Challenge 基准测试中，AI 高效完成了多调度器与自动化统计脚本的编写，开发者则重点把关“时钟精度校准”、“父进程轮询干扰”及“完成时间与延迟指标误导”等语义问题，通过实机运行与 `-icount` 可复现日志完成闭环验证，大幅提升了开发与对比分析效率。

@@ -2,9 +2,112 @@
 
 ## 2410699 张欣妍（成员 A）
 
+### 功能模块一提示词（任务 1-1：alloc_proc 补齐 Lab6 调度字段）
 
+````markdown
+[PROMPT]
+任务：在 lab6 工程中，只修改 kern/process/proc.c 里 “//lab6 function1-1 YOUR CODE update alloc_proc” 标记所在的 alloc_proc()，为新建 PCB 补齐 lab6 调度字段的初始化。必须直接修改真实文件并落盘，不要只输出代码片段。
 
+操作要求：
+1) 保留 kmalloc、memset、state=PROC_UNINIT、pid=-1、pgdir=boot_pgdir_pa，以及 lab5 的 wait_state/cptr/yptr/optr 初始化，一行都不能删；
+2) 只在 if (proc != NULL) 内、lab5 字段之后追加 lab6 的 6 个字段初始化；
+3) 不得入队：不调用 sched_class_enqueue、list_add、wakeup_proc、schedule，不写 current、不碰全局 rq；
+4) 原有注释（包括 “//lab6 function1-1 YOUR CODE update alloc_proc” 占位行）保持原样、不要删除；在 6 项初始化前加一行 “//lab6 function1-1 2410699 update alloc_proc”，保留实验室要求的学号标记；
+5) 文件是 CRLF 换行，保持 4 空格缩进与中文注释风格；不要改本文件其他函数与 lab2~lab5 标记。
 
+[RELY]
+1) struct proc_struct（kern/process/proc.h:43-68）调度字段：
+   struct run_queue *rq; list_entry_t run_link; int time_slice;
+   skew_heap_entry_t lab6_run_pool; uint32_t lab6_stride; uint32_t lab6_priority;
+2) struct run_queue（kern/schedule/sched.h:40-47）：run_list、proc_num、max_time_slice、lab6_run_pool；MAX_TIME_SLICE=5（sched.h:8）。
+3) list.h：list_init(list_entry_t *le) 令 le->next=le->prev=le；list_add/list_add_before/list_del_init 都要求节点已初始化。
+4) skew_heap.h：skew_heap_init(skew_heap_entry_t *a) 置 a->left=a->right=a->parent=NULL；skew_heap_insert 内部会再次 init，但入队前节点必须是确定值。
+5) alloc_proc 已 memset 整个 PCB；但 run_link 的零值（next/prev=NULL）不是合法空链表，必须 list_init。
+6) 调度约定：RR_enqueue（default_sched.c:27-38）在 proc->time_slice == 0 或 proc->time_slice > rq->max_time_slice 时把 proc->time_slice 重置为 rq->max_time_slice（负数不会进入该重置分支）；lab6_set_priority(0) 会把当前进程的 lab6_priority 置为 1（proc.c:1037-1044），0 在 PCB 中保留“尚未设置”的语义。Stride 的优先级归一和 pass 计算由成员 C 实现，不在本函数里提前改成 1。
+7) 调用方：proc_init()（proc.c:1048+）先用 alloc_proc 造 idleproc，kernel_thread→do_fork 再为每个新进程调用；返回后由 set_links 挂 proc_list、由 hash_proc 挂 hash_list，调度字段在此之前必须已是合法空值。
+
+[GUARANTEE]
+- 签名不变：static struct proc_struct *alloc_proc(void)；kmalloc 失败返回 NULL。
+- 必须且只能新增这 6 项初始化（顺序不限，可各配一句中文注释）：
+  proc->rq = NULL;
+  proc->time_slice = 0;
+  list_init(&(proc->run_link));
+  skew_heap_init(&(proc->lab6_run_pool));
+  proc->lab6_stride = 0;
+  proc->lab6_priority = 0;
+- 不得把 time_slice 设成 MAX_TIME_SLICE（会让 enqueue 的归一逻辑失效）；不得把 lab6_priority 设成 1（初值表示“未设置”，由 lab6_set_priority 归一）。
+- 不得用 memset 代替 list_init，不得把 run_link 置 NULL，不得调用任何队列操作。
+
+[SPECIFICATION]
+## alloc_proc（lab6 增补）
+Pre: 任意上下文可调用；不要求 sched_init 已完成（alloc_proc 不得依赖 rq）。
+Post: 返回 PCB 处于 PROC_UNINIT；六个调度字段满足：
+  rq == NULL；run_link 自环空链表；time_slice == 0；lab6_run_pool 三指针 NULL；lab6_stride == 0；lab6_priority == 0。
+Cases:
+  Case 1 kmalloc 失败 → 返回 NULL，不修改任何全局变量。
+  Case 2 成功 → 只初始化本 PCB；不入队、不增加 nr_process（由 set_links 负责）。
+  Case 3 idleproc（pid 0）也走本函数 → 字段同样合法；idleproc 不参与入队，但每 tick 会被 sched_class_proc_tick 置 need_resched。
+  Case 4 进程被回收前可能多次 enqueue/dequeue → run_link 必须能被 list_del_init 反复使用（自环初值满足）。
+Requirements: 先 memset，再基础字段，再 lab5 字段，最后 lab6 字段；不得提前把进程加入运行队列。
+验收：
+  a) make 编译无 warning/error；
+  b) gdb 在 alloc_proc 的 return 处 p *proc，六个字段符合上表；
+  c) make qemu 后 priority 能正常 fork/切换/退出，无 list 相关 panic。
+````
+
+### 功能模块一提示词（任务 1-2：interrupt_handler 每 tick 派发节拍）
+
+````markdown
+[PROMPT]
+任务：只修改 kern/trap/trap.c 的 interrupt_handler() 中 IRQ_S_TIMER 分支（标记 “//lab6 function1-2 YOUR CODE update interrupt_handler” 所在文件），把 lab5 的“每 TICK_NUM=100 个 tick 置一次 current->need_resched”改为“每个 tick 把节拍交给当前调度类”。必须直接修改真实文件。
+
+操作要求：
+1) 保留 clock_set_next_event() 与 ticks++（顺序：续期 → 计数 → 派发）；
+2) 删除 ticks % TICK_NUM 的 if 块及其中的 assert/need_resched 赋值和只解释旧逻辑的注释，不得调用 print_ticks；保留分支入口处已有的 OpenSBI 续期说明；
+3) 在 current != NULL 时调用 sched_class_proc_tick(current)；
+4) 不调用 schedule()/proc_run()/switch_to()，不直接写 current->need_resched，不在本函数里出现 RR/Stride 的 time_slice/stride 细节；
+5) 保留 IRQ_S_SOFT、default 分支与 exception_handler 全部逻辑；保留 lab3/lab5 标记行以及与本次修改无关的历史注释；
+6) 原有注释（包括 “//lab6 function1-2 YOUR CODE update interrupt_handler” 占位行）保持原样、不要删除；在派发代码前加一行 “//lab6 function1-2 2410699 update interrupt_handler”，保留实验室要求的学号标记；文件 CRLF，风格不变。
+
+[RELY]
+1) trap.c 已 #include <sched.h>（第 15 行）；sched.h:52 声明 void sched_class_proc_tick(struct proc_struct *proc)；
+   sched.c:37-47 实现：proc != idleproc 时转 sched_class->proc_tick(rq, proc)，否则 proc->need_resched = 1。
+2) clock.c：volatile size_t ticks（第 7 行）；timebase=100000（第 28 行）→ 10ms/tick；clock_set_next_event()=sbi_set_timer(get_cycles()+timebase)（第 45 行）；OpenSBI 只挂一个定时事件，必须每拍续期。
+3) libs/riscv.h:161 IRQ_S_TIMER=5；trap.c:111 已把 cause 最高位剥离。
+4) proc.h:78 extern struct proc_struct *current；proc_init 之前 current==NULL，但 intr_enable 在 proc_init 之后（init.c:40-44），仍要判空防御。
+5) MAX_TIME_SLICE=5（sched.h:8）→ 每个进程连续最多 5 tick≈50ms；RR_proc_tick（default_sched.c:65-75）每 tick 把 time_slice 减 1，减到 0 置 need_resched=1。Stride 的 proc_tick 由成员 C 实现，接口语义相同。
+6) trap()（trap.c:226-255）只在 !in_kernel 时检查 need_resched 并调用 schedule()；内核线程在主动调度点让出。
+7) 评分构建带 -DDEBUG_GRADE，print_ticks() 被调用会 panic("EOT: kernel seems ok.")，所以不能恢复 lab3 的“100 ticks 打印/关机”。
+
+[GUARANTEE]
+- 只改 IRQ_S_TIMER 分支；IRQ_S_SOFT/default/exception_handler 不动。
+- 分支固定为：
+      clock_set_next_event();
+      ticks++;
+      if (current != NULL) {
+          sched_class_proc_tick(current);
+      }
+      break;
+- 不得在分支中调用 schedule()、不得直接置 need_resched、不得修改 tf 或 current。
+- 不得保留任何 ticks % TICK_NUM 逻辑；不得把 sched_class_proc_tick 放进 if (ticks % TICK_NUM == 0)。
+- TICK_NUM 宏与 print_ticks() 可以保留（未被调用），不得删除以免影响其他构建。
+
+[SPECIFICATION]
+## interrupt_handler / IRQ_S_TIMER
+Pre: 时钟中断在 S 态进入；tf->cause 已剥离最高位等于 IRQ_S_TIMER；current 可能为 NULL。
+Post: 下一次时钟事件已挂好；ticks 加 1；current 非空时当前调度类的 proc_tick 已被调用（时间片减 1，必要时 need_resched 置 1）；中断返回后由 trap() 在返回用户态前决定是否 schedule()。
+Cases:
+  Case 1 current == NULL → 只续期+计数，不派发（不得空指针解引用）。
+  Case 2 current == idleproc → sched_class_proc_tick 内部置 need_resched=1，cpu_idle 随即 schedule。
+  Case 3 current 是用户进程 → 每 tick time_slice-1；到 0 置 need_resched；trap() 返回用户态前调用 schedule()。
+  Case 4 current 是内核线程（in_kernel）→ 同样计 tick，但 trap() 不做调度检查；由内核线程主动 schedule。
+Requirements: 续期必须在最前（否则丢拍后可能再也收不到中断）；不得在中断上下文直接切换进程；不得把“置 need_resched”写死在本函数，否则切换成 Stride 后 time_slice/stride 都不更新。
+验收：
+  a) make 编译通过；
+  b) gdb 断 sched_class_proc_tick，连续 c 看到同一进程 time_slice 5→4→3→2→1→0、随后 need_resched=1 并换人；
+  c) make qemu 的 priority 中 children 能持续轮转，ticks 持续增长；
+  d) make grade 不因时钟停摆超时。
+````
 
 ## 2411433 李烁菲（成员 B）
 
