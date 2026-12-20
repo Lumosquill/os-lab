@@ -8,8 +8,8 @@ mkdir -p sched_logs
 for A in $ALGOS; do
     make clean >/dev/null 2>&1
     make build-sched_bench DEFS+="-DUSE_SCHED_$A" >/dev/null 2>&1 || { echo "build $A failed"; exit 1; }
-    timeout 300 $QEMU_BIN -machine virt -nographic -bios default \
-        -device loader,file=bin/ucore.img,addr=0x80200000 -icount shift=0,sleep=off 2>&1 \
+    timeout --foreground 300 $QEMU_BIN -machine virt -nographic -bios default \
+        -device loader,file=bin/ucore.img,addr=0x80200000 -icount shift=0,sleep=off < /dev/null 2>&1 \
         | tr -d '\r' | sed -n '/sched class/,/BENCH_DONE/p' > sched_logs/$A.log
     echo "$A: $(grep -c BENCH_DONE sched_logs/$A.log) done"
 done
