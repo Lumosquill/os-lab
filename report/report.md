@@ -1,4 +1,4 @@
-# OSLab5 实验报告
+# OSLab6 实验报告
 
 ## 实验基本信息
 
@@ -366,7 +366,6 @@ Post-Condition: 每次调用把 time_slice 减 1；减到 0 时置 need_resched=
   Case 1: time_slice 已经是 0 → 不得下溢成负数，仍保持 need_resched=1。
 Requirements: 不在这里直接调用 schedule()；重新调度由 trap() 在返回前检查 need_resched 触发。
 
-验收：make 编译通过；make grade 的 “-RR Scheduler: OK”；make qemu 启动后打印 “sched class: RR_scheduler”，priority 程序的 “sched result:” 一行五个数都接近 1（RR 不区分优先级，各进程获得的 CPU 大致相同）。
 ````
 
 #### 实现迭代过程
