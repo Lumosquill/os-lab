@@ -236,3 +236,78 @@ pick_next 返回 lab6_priority 最大者，0 视为最高；同优先级之间�
 
 
 ## 2411570 何美璇（成员 C）
+
+### 功能模块三提示词（Stride 调度算法）
+
+````markdown
+[PROMPT]
+任务：修改文件 kern/schedule/default_sched_stride.c，实现 lab6 的“Stride 调度类”功能模块。位置是带 “//lab6 function3 YOUR CODE” 的标记处。需要实现的函数有 proc_stride_comp_f、stride_init、stride_enqueue、stride_dequeue、stride_pick_next、stride_proc_tick，并在文件末尾定义 struct sched_class stride_sched_class（name 必须是 "stride_scheduler"），把五个调度接口接入通用调度框架。另外修改 kern/schedule/sched.c：只把 sched_init 里的 sched_class = &default_sched_class; 改成 sched_class = &stride_sched_class;，其余不动。
+
+操作要求：你必须在项目中修改实际文件，而不是仅展示代码。保留文件开头已有的 #include；只改动标记处；不要修改 default_sched.c（RR，成员 B 负责）、other_sched.c（Challenge 1）、proc.h、proc.c、trap.c，以及 sched.c 中上述一行以外的内容；把标记中的 “YOUR CODE” 替换为学号 2411570。default_sched_stride.c 保持原有的 LF 换行，sched.c 保持 CRLF 换行，沿用原有代码风格与缩进。除 stride_sched_class 外不得新增对外可见的全局符号，其余函数都用 static。
+
+输出要求：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程真实代码为准，不要引入无关功能（不要加多核锁，不要实现 stride 的重置或老化）。完成后用 make 确认可以编译，运行 priority 程序并给出 sched result，最后用简短文字说明每个函数处理了哪些边界情况。
+
+[RELY]
+1) Stride 调度规则：每个可运行进程有一个 stride 和一个步长 pass = BIG_STRIDE / priority；每次调度选择 stride 最小的进程，选中后把它的 stride 加上 pass；优先级越大步长越小，被选中的次数越多，时间片数与优先级成正比。
+2) 斜堆（libs/skew_heap.h）是最小堆：skew_heap_init(a)；skew_heap_insert(a, b, comp) 把节点 b 插入以 a 为根的堆并返回新根；skew_heap_remove(a, b, comp) 从以 a 为根的堆中删除节点 b 并返回新根，b 可以在堆中任意位置，删除时只使用 b 的 parent、left、right，不会再比较 b 的 stride；compare_f 的类型是 int (*)(void *a, void *b)，skew_heap_merge 内部用 comp(a, b) == -1 判断 a 是否作为堆根，所以比较函数只能返回 -1、0、1。
+   struct run_queue { list_entry_t run_list; unsigned int proc_num; int max_time_slice; skew_heap_entry_t *lab6_run_pool; };   // lab6_run_pool 是堆根，队列为空时为 NULL
+   struct proc_struct 中与调度有关的字段：skew_heap_entry_t lab6_run_pool（进程在堆中的节点）、uint32_t lab6_stride、uint32_t lab6_priority、int time_slice、struct run_queue *rq、volatile bool need_resched。成员 A 的 alloc_proc 已把新进程初始化为 rq=NULL、time_slice=0、skew_heap_init(&proc->lab6_run_pool)、lab6_stride=0、lab6_priority=0。lab6_priority 由用户态 lab6_setpriority 设置，设置之前为 0。le2proc(le, member) 由链表或堆节点还原 proc_struct 指针。
+3) 框架如何调用这五个接口（sched.c，由成员 A 保证）：
+   - sched_init：rq->max_time_slice = MAX_TIME_SLICE 后调用 init(rq)；紧接着 Challenge 1 的 sched_class_override 会被调用，未定义 USE_SCHED_* 宏时原样返回，不要改动；
+   - schedule()：need_resched=0；若 current 仍是 RUNNABLE 则 enqueue(current)（idleproc 不入队）；next = pick_next()，非空则 dequeue(next)，为空则运行 idleproc。也就是先 pick_next 再 dequeue，pick_next 执行时进程还在堆里；
+   - wakeup_proc：被唤醒且不是 current 的进程调用 enqueue；
+   - 时钟中断每个 tick 调用 sched_class_proc_tick(current)，idleproc 由框架直接置 need_resched=1，其余进程才会调到 proc_tick。
+4) 评分注入测试（tools/test_lab6.c）对 Stride 的检查：stride_sched_class.name 等于 "stride_scheduler" 且五个函数指针都非空；对一个被 memset 清零的 run_queue 调用 init 后，proc_num==0 且 lab6_run_pool==NULL；两个 mock 进程（pid 101，优先级 1，stride 0；pid 102，优先级 2，stride 100，节点都已 skew_heap_init）依次入队后，proc_num==2 且 lab6_run_pool 非空；pick_next 返回 pid 101，且 101 的 lab6_stride 大于 0；time_slice 为 1 时调用 proc_tick 后 time_slice==0 且 need_resched==1；再依次 dequeue 两个进程后，proc_num==0 且 lab6_run_pool==NULL。
+5) user/priority.c：父进程优先级设为 6，fork 出 5 个子进程，子进程各自把优先级设为 1 到 5，运行到 gettime_msec 超过 2000 后退出；最后按各子进程累计值与第一个子进程的比值打印 sched result。指导书给出的参考输出中，累计值约为 316000、460000、620000、788000、944000，随优先级递增。
+6) 单核系统；enqueue、dequeue、pick_next 都在关中断的临界区内被调用，Stride 内部不需要加锁。
+
+[GUARANTEE]
+- 函数签名必须与 sched_class 中的函数指针类型一致：
+  static int proc_stride_comp_f(void *a, void *b);
+  static void stride_init(struct run_queue *rq);
+  static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+  static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+  static struct proc_struct *stride_pick_next(struct run_queue *rq);
+  static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+  struct sched_class stride_sched_class = { .name = "stride_scheduler", .init = stride_init, ... };
+- BIG_STRIDE 在 default_sched_stride.c 内用 #define 定义为 0x7FFFFFFF。步长最大为 BIG_STRIDE（优先级最小按 1 处理），队列中任意两个进程的 stride 之差不超过最大步长，所以差值小于 2^31，可以用 int32_t 表示；
+- 状态一致性：任意时刻 rq->proc_num 等于堆中的进程节点数；进程在堆中 ⇔ proc->rq == rq；
+- 只修改 lab6_stride、lab6_run_pool、time_slice、rq 和 need_resched，不得修改 lab6_priority。
+
+[SPECIFICATION]
+## proc_stride_comp_f
+Pre-Condition: a、b 分别是两个进程的 lab6_run_pool 节点指针。
+Post-Condition: a 的 stride 小于 b 返回 -1，相等返回 0，大于返回 1。
+Requirements: 先做无符号减法，再把差值转成 int32_t，用差值的符号判断；不得直接比较两个 uint32_t（stride 回绕后顺序会反）；不得直接返回差值本身（skew_heap_merge 只认 -1）。
+## stride_init
+Pre-Condition: rq 指向一个存储空间有效的 run_queue（内容可能是随机值或全 0）。
+Post-Condition: run_list 为空链表，lab6_run_pool==NULL，proc_num==0，max_time_slice==MAX_TIME_SLICE。
+Requirements: max_time_slice 在 init 内部设置，不依赖调用者事先赋值。
+## stride_enqueue
+Pre-Condition: proc 当前不在任何队列中（proc->rq==NULL）。
+Post-Condition: proc 的堆节点已插入 rq->lab6_run_pool，并更新堆根；proc->rq==rq；proc_num 加 1；proc->time_slice 属于 [1, max_time_slice]。
+  Case 1: proc->rq 不为 NULL（重复入队）→ assert 失败。
+  Case 2: proc->time_slice==0（刚创建或刚用完）或大于 max_time_slice（异常值）→ 重置为 max_time_slice。
+  Case 3: 0 < time_slice <= max_time_slice（例如进程中途 yield）→ 保持原值，不得重新装满。
+Requirements: 不得在这里修改 lab6_stride，stride 只在 pick_next 里增加。
+## stride_dequeue
+Pre-Condition: proc 在 rq 中。
+Post-Condition: proc 的节点已从堆中摘除并更新堆根，节点恢复为空节点（skew_heap_init）；proc->rq==NULL；proc_num 减 1；最后一个进程摘除后 lab6_run_pool==NULL。
+  Case 1: proc 不在 rq 中（proc->rq 不等于 rq，或 proc_num 为 0）→ assert 失败。
+Requirements: 摘除堆中任意位置的节点都要用 skew_heap_remove，并接收它返回的新根。
+## stride_pick_next
+Pre-Condition: 无。
+Post-Condition: 返回堆顶进程（用 le2proc 还原），并把它的 lab6_stride 加上步长；不摘除，不改变其他字段。
+  Case 1: 队列为空（lab6_run_pool==NULL）→ 返回 NULL。
+  Case 2: lab6_priority==0 → 按优先级 1 处理，stride 加 BIG_STRIDE，不得做除以 0。
+  Case 3: lab6_priority>0 → stride 加 BIG_STRIDE / lab6_priority。
+Requirements: stride 只能在这里更新；返回的进程仍在堆里，由 schedule() 随后调用 dequeue 摘除。
+## stride_proc_tick
+Pre-Condition: proc 是当前正在运行的非 idle 进程。
+Post-Condition: time_slice 大于 0 时减 1；减到 0 时置 need_resched=1。
+  Case 1: time_slice 已经是 0 → 不得下溢成负数，仍保持 need_resched=1。
+Requirements: 不在这里直接调用 schedule()；重新调度由 trap() 在返回前检查 need_resched 触发。
+## stride_sched_class 与 sched_init
+stride_sched_class 的 name 为 "stride_scheduler"，五个函数指针依次指向上面的五个函数。sched_init 中只把默认调度类改为 &stride_sched_class，启动时应输出 sched class: stride_scheduler。
+
+````

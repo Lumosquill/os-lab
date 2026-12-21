@@ -6,7 +6,7 @@
 | -------- | ----------------------------------- |
 | **实验名称** | Lab 6: 进程调度                    |
 | **小组成员** | 2411570-何美璇、2410699-张欣妍、2411433-李烁菲 |
-| **完成日期** | 2026-12-20                        |
+| **完成日期** | 2026-12-21                       |
 
 ### 小组分工
 
@@ -16,7 +16,7 @@
 | ----------- | -------------------------------- | --------------------- |
 | 2410699-张欣妍 | 模块一（任务 1-1 更新进程控制块初始化、任务 1-2 更新时钟中断、任务 1-3 理解调度器框架） | 功能模块一相关部分（含任务 1-3 理解题） |
 | 2411433-李烁菲 | 模块二+challenge1 |  实验目的、整体分析、OS知识点对照、负责模块相关部分                   |
-| 2411570-何美璇 |                      |    |
+| 2411570-何美璇 | <span style="color:">模块三：Stride 调度算法</span> | <span style="color:">阶段四整体分析、功能模块三相关部分、测试与验证</span> |
 
 
 ## 一、实验目的
@@ -123,7 +123,15 @@ Lab 6 对调度子系统进行了面向对象式的重构：
 
 **阶段四：实现并切换至 Stride Scheduling 调度算法（功能模块三）**
 
-（要参考具体实现来补充）
+<span style="color:">**算法实现（kern/schedule/default_sched_stride.c）：** 用斜堆（`libs/skew_heap.h`）组织运行队列，`rq->lab6_run_pool` 指向堆顶，进程在堆中的节点是 `proc->lab6_run_pool`。实现 `proc_stride_comp_f`、`stride_init`、`stride_enqueue`、`stride_dequeue`、`stride_pick_next` 和 `stride_proc_tick`，并定义 `stride_sched_class`（"stride_scheduler"）。</span>
+
+<span style="color:">**比较与溢出处理：** `BIG_STRIDE` 取 `0x7FFFFFFF`，步长为 `BIG_STRIDE / priority`。比较函数先用无符号减法求 stride 之差，再转成 `int32_t` 判断符号，返回 -1、0 或 1，这样 stride 回绕之后仍能得到正确的先后顺序。</span>
+
+<span style="color:">**状态与边界保障：** stride 只在 `stride_pick_next` 中增加，选出堆顶后加上步长，优先级为 0 时按 1 处理；入队时用 `assert(proc->rq == NULL)` 防止重复入队，仅在 `time_slice` 为 0 或越界时重置时间片；出队后把堆节点恢复为空节点，并同步维护 `proc->rq` 与 `rq->proc_num`。</span>
+
+<span style="color:">**切换调度类（kern/schedule/sched.c）：** 把 `sched_init` 中的 `sched_class = &default_sched_class` 改为 `&stride_sched_class`。Challenge 1 的 `sched_class_override` 保持不变，用 `-DUSE_SCHED_RR` 仍可切回 RR。</span>
+
+<span style="color:">阶段验收：运行 `make qemu`，输出 `sched class: stride_scheduler`，`priority` 中优先级为 1 到 5 的五个子进程累计值随优先级递增，`sched result` 为 `1 2 3 3 4`（与指导书参考输出的趋势一致，具体数值随运行环境波动）；评分注入测试输出 `[Test Stride Scheduler] PASS`。具体输出见 5.1。</span>
 
 
 
@@ -777,7 +785,9 @@ Requirements: 不在这里直接调用 schedule()；重新调度由 trap() 在�
 
 **3. `make grade` 输出与 QEMU 现象**
 
-`make grade` 输出（【待补】要等模块三stride部分完成后运行）：
+<span style="color:">`make grade` 输出：</span>
+
+![make grade 输出](images/stride_make_grade.png)
 
 
 
@@ -1015,8 +1025,7 @@ pick_next 返回 lab6_priority 最大者，0 视为最高；同优先级之间�
 | SJF | 906 | 464 | 462 | 2220 | 18 | 20 | 290 | 1150 | 1440 | 3 1 4 2 0 |
 | PRIO | 906 | 464 | 462 | 2220 | 17 | 20 | 287 | 1425 | 1440 | 3 1 4 2 0 |
 | MLFQ | 1358 | 916 | 40 | 2220 | 46 | 180 | 880 | 1440 | 1440 | 3 1 4 2 0 |
-
-【待更新】Stride 一行暂未填写，成员 C 的 `default_sched_stride.c` 合入后请重新运行 `bash tools/run_sched_bench.sh STRIDE` 并补充这一行。或者运行全量`bash tools/run_sched_bench.sh`来替换整张表格
+| <span style="color:">STRIDE</span> | <span style="color:">934</span> | <span style="color:">566</span> | <span style="color:">100</span> | <span style="color:">1850</span> | <span style="color:">58</span> | <span style="color:">130</span> | <span style="color:">810</span> | <span style="color:">1195</span> | <span style="color:">1200</span> | <span style="color:">3 1 4 2 0</span> |
 
 PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高的优先级”，两者选择顺序一致；差别在场景 B 的密集作业完成时间（SJF 非抢占，PRIO 在同级间轮转）。
 
@@ -1052,34 +1061,287 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 
 
 
-### 功能模块三：复制用户进程功能
+### <span style="color:">功能模块三：Stride 调度算法</span>
 
 **负责人：2411570-何美璇**
 
 #### 模块功能描述
 
-**需要实现/修改的函数：**
+<span style="color:">**需要实现/修改的函数（均在 `kern/schedule/default_sched_stride.c`，另在 `sched.c` 中改一行）：**</span>
 
+```c
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+struct sched_class stride_sched_class;   // 把上面五个接口函数接入通用调度框架
+```
 
-**功能说明：**
+<span style="color:">**功能说明：**</span>
 
+<span style="color:">**1）总体思路：** 调度框架 `sched.c` 和 RR 一样不需要改，Stride 只是换了运行队列的组织方式和选人规则。每个进程有一个 stride，每次选 stride 最小的进程运行，被选中后 stride 加上步长 `BIG_STRIDE / priority`。优先级越大步长越小，stride 增长越慢，被选中的次数越多。运行队列用斜堆保存，堆顶就是 stride 最小的进程，不需要每次扫描整个队列。</span>
+
+<span style="color:">**2）各文件修改：** `kern/schedule/default_sched_stride.c` 实现六个函数并定义 `stride_sched_class`；`kern/schedule/sched.c` 的 `sched_init` 里把默认调度类换成 `stride_sched_class`。</span>
+
+<span style="color:">**3）关键逻辑：** stride 只在 `stride_pick_next` 里增加；比较函数用有符号差值处理回绕；`proc_num`、`proc->rq` 和堆的内容保持一致。下面按代码分段说明每一段做什么、为什么这样写。</span>
+
+<span style="color:">**实现代码：**</span>
+
+<span style="color:">**（1）`default_sched_stride.c`：数据结构约定、`BIG_STRIDE` 和比较函数。** 比较函数决定斜堆的顺序，要在 stride 回绕后仍然正确。</span>
+
+```c
+//lab6 function3 2411570 Stride 调度类
+// 数据结构约定：
+//   rq->lab6_run_pool   : 斜堆（最小堆）的根，stride 最小的进程在堆顶；队列为空时为 NULL
+//   proc->lab6_run_pool : 进程在斜堆里的节点
+//   proc->lab6_stride   : 进程当前的 stride（uint32_t，允许回绕）
+//   proc->lab6_priority : 优先级，越大获得的 CPU 份额越多；0 表示还没有设置，按 1 处理
+//   proc->time_slice    : 剩余时间片，由 proc_tick 每个时钟节拍减 1
+//   rq->proc_num        : 队列中的进程数，必须始终等于堆中的节点数
+
+// BIG_STRIDE 取 0x7FFFFFFF（int32_t 的最大值）。每次调度只给 stride 加 BIG_STRIDE / priority，
+// 步长最大不超过 BIG_STRIDE，所以队列里任意两个进程的 stride 之差都小于 2^31，
+// 用有符号数做差就能在 uint32_t 回绕之后仍然得到正确的大小关系。
+#define BIG_STRIDE 0x7FFFFFFF
+
+// proc_stride_comp_f - 斜堆的比较函数：a 的 stride 小返回 -1，相等返回 0，大返回 1
+// 必须先做无符号减法再转成 int32_t，不能直接比较两个 uint32_t，否则回绕后顺序会反
+static int
+proc_stride_comp_f(void *a, void *b)
+{
+    struct proc_struct *p = le2proc(a, lab6_run_pool);
+    struct proc_struct *q = le2proc(b, lab6_run_pool);
+    int32_t c = p->lab6_stride - q->lab6_stride;
+    if (c > 0)
+        return 1;
+    else if (c == 0)
+        return 0;
+    else
+        return -1;
+}
+```
+
+<span style="color">说明：`BIG_STRIDE` 取 `0x7FFFFFFF`，因为最大步长就是 `BIG_STRIDE`（优先级最小按 1 处理），队列里任意两个进程的 stride 之差不超过最大步长，差值小于 2^31 才能用 `int32_t` 表示。比较时要先做无符号减法再转成 `int32_t`，直接比较两个 `uint32_t` 的话，回绕后较小的值会被当成最大。返回值只能是 -1、0、1，因为 `skew_heap_merge` 里判断的是 `comp(a, b) == -1`。</span>
+
+<span style="color:">**（2）`default_sched_stride.c`：`stride_init`、`stride_enqueue`、`stride_dequeue`。** 这三个函数维护斜堆和运行队列的状态。</span>
+
+```c
+// stride_init - 初始化运行队列：空堆、0 个进程、设置时间片上限
+static void
+stride_init(struct run_queue *rq)
+{
+    list_init(&(rq->run_list)); // Stride 不用链表，这里只是保持成空链表
+    rq->lab6_run_pool = NULL;
+    rq->proc_num = 0;
+    rq->max_time_slice = MAX_TIME_SLICE; // 不依赖调用者是否事先设置
+}
+
+// stride_enqueue - 把进程插入斜堆，并保证时间片在 [1, max_time_slice] 内
+static void
+stride_enqueue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc->rq == NULL); // 防止重复入队：已经在某个队列里的进程不能再次插入
+    rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool, &(proc->lab6_run_pool), proc_stride_comp_f);
+    // 时间片为 0（刚创建或刚用完）或比上限还大（异常值）时重新装满，yield 回来还有剩余的保持原值
+    if (proc->time_slice == 0 || proc->time_slice > rq->max_time_slice)
+    {
+        proc->time_slice = rq->max_time_slice;
+    }
+    proc->rq = rq;
+    rq->proc_num++;
+}
+
+// stride_dequeue - 把进程从斜堆中摘除，并把堆节点恢复成空节点，便于之后再次入队
+static void
+stride_dequeue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc->rq == rq && rq->proc_num > 0); // 必须确实在这个队列里
+    rq->lab6_run_pool = skew_heap_remove(rq->lab6_run_pool, &(proc->lab6_run_pool), proc_stride_comp_f);
+    skew_heap_init(&(proc->lab6_run_pool));
+    proc->rq = NULL;
+    rq->proc_num--;
+}
+```
+
+<span style="color:">说明：`stride_init` 把堆根置空、`proc_num` 置 0，并自己设置 `max_time_slice`，评分测试会先把 `run_queue` 清零再调用 `init`。`stride_enqueue` 用 `assert(proc->rq == NULL)` 防止重复入队，时间片只在为 0 或越界时重置，中途 yield 回来的进程保留剩余时间片，入队时不改 stride。`stride_dequeue` 用 `skew_heap_remove` 摘除任意位置的节点并接收新的堆根，之后用 `skew_heap_init` 把节点恢复为空节点，再次入队时不会带着旧的指针；`proc->rq`、`proc_num` 与堆同步变化。</span>
+
+<span style="color:">**（3）`default_sched_stride.c`：`stride_pick_next` 和 `stride_proc_tick`。** 选出 stride 最小的进程并更新它的 stride，每个时钟节拍消耗一个时间片。</span>
+
+```c
+// stride_pick_next - 返回堆顶（stride 最小）的进程，并把它的 stride 加上步长；队列为空返回 NULL
+// 这里只"看"堆顶，不摘除，摘除由 schedule() 随后调用的 dequeue 完成。
+// stride 在这里更新是安全的：skew_heap_remove 只用被删节点的 parent/left/right，不会再比较它的 stride。
+static struct proc_struct *
+stride_pick_next(struct run_queue *rq)
+{
+    if (rq->lab6_run_pool == NULL)
+    {
+        return NULL;
+    }
+    struct proc_struct *p = le2proc(rq->lab6_run_pool, lab6_run_pool);
+    if (p->lab6_priority == 0)
+    {
+        p->lab6_stride += BIG_STRIDE; // 优先级还没设置，按 1 处理，同时避免除以 0
+    }
+    else
+    {
+        p->lab6_stride += BIG_STRIDE / p->lab6_priority;
+    }
+    return p;
+}
+
+// stride_proc_tick - 每个时钟节拍消耗当前进程一个时间片，用完则请求重新调度
+// 注意：idleproc 由 sched_class_proc_tick() 在框架层单独处理，不会进入这里
+static void
+stride_proc_tick(struct run_queue *rq, struct proc_struct *proc)
+{
+    if (proc->time_slice > 0)
+    {
+        proc->time_slice--;
+    }
+    if (proc->time_slice == 0)
+    {
+        proc->need_resched = 1;
+    }
+}
+```
+
+<span style="color:">说明：`stride_pick_next` 只看堆顶、不摘除，摘除由 `schedule()` 紧接着调用的 `dequeue` 完成；队列为空返回 `NULL`，框架会切换到 `idleproc`。优先级为 0 时按 1 处理，避免除以 0。stride 在这里更新时进程还在堆里，这是安全的：`skew_heap_remove` 只使用被删节点的 `parent`、`left`、`right`，不会再比较它的 stride。`stride_proc_tick` 与 RR 相同，先判断 `time_slice > 0` 再减，避免下溢。</span>
+
+<span style="color:">**（4）`default_sched_stride.c`：定义 `stride_sched_class`。** 把上面的函数接入调度框架，`name` 必须是 `"stride_scheduler"`，评分测试会检查。</span>
+
+```c
+struct sched_class stride_sched_class = {
+    .name = "stride_scheduler",
+    .init = stride_init,
+    .enqueue = stride_enqueue,
+    .dequeue = stride_dequeue,
+    .pick_next = stride_pick_next,
+    .proc_tick = stride_proc_tick,
+};
+```
+
+<span style="color:">**（5）`sched.c`：切换调度类。** `sched_init` 中的修改只有一行（其后保留 Challenge 1 的 `sched_class_override`）：</span>
+
+```diff
+-    sched_class = &default_sched_class;
++    sched_class = &stride_sched_class; // lab6 function3：默认调度类由 RR 换成 Stride
+```
+
+<span style="color:">说明：不做这一步，系统运行的仍是 RR，`sched class:` 一行会显示 `RR_scheduler`，Stride 的代码不会被用到。`sched_class_override` 在没有定义 `USE_SCHED_*` 宏时原样返回，所以默认运行 Stride，用 `-DUSE_SCHED_RR` 仍可切回 RR。</span>
 
 #### 最终提示词
 
+````markdown
+[PROMPT]
+任务：修改文件 kern/schedule/default_sched_stride.c，实现 lab6 的“Stride 调度类”功能模块。位置是带 “//lab6 function3 YOUR CODE” 的标记处。需要实现的函数有 proc_stride_comp_f、stride_init、stride_enqueue、stride_dequeue、stride_pick_next、stride_proc_tick，并在文件末尾定义 struct sched_class stride_sched_class（name 必须是 "stride_scheduler"），把五个调度接口接入通用调度框架。另外修改 kern/schedule/sched.c：只把 sched_init 里的 sched_class = &default_sched_class; 改成 sched_class = &stride_sched_class;，其余不动。
+
+操作要求：你必须在项目中修改实际文件，而不是仅展示代码。保留文件开头已有的 #include；只改动标记处；不要修改 default_sched.c（RR，成员 B 负责）、other_sched.c（Challenge 1）、proc.h、proc.c、trap.c，以及 sched.c 中上述一行以外的内容；把标记中的 “YOUR CODE” 替换为学号 2411570。default_sched_stride.c 保持原有的 LF 换行，sched.c 保持 CRLF 换行，沿用原有代码风格与缩进。除 stride_sched_class 外不得新增对外可见的全局符号，其余函数都用 static。
+
+输出要求：直接进行文件操作，使用下面 [RELY]、[GUARANTEE]、[SPECIFICATION] 部分的信息，以工程真实代码为准，不要引入无关功能（不要加多核锁，不要实现 stride 的重置或老化）。完成后用 make 确认可以编译，运行 priority 程序并给出 sched result，最后用简短文字说明每个函数处理了哪些边界情况。
+
+[RELY]
+1) Stride 调度规则：每个可运行进程有一个 stride 和一个步长 pass = BIG_STRIDE / priority；每次调度选择 stride 最小的进程，选中后把它的 stride 加上 pass；优先级越大步长越小，被选中的次数越多，时间片数与优先级成正比。
+2) 斜堆（libs/skew_heap.h）是最小堆：skew_heap_init(a)；skew_heap_insert(a, b, comp) 把节点 b 插入以 a 为根的堆并返回新根；skew_heap_remove(a, b, comp) 从以 a 为根的堆中删除节点 b 并返回新根，b 可以在堆中任意位置，删除时只使用 b 的 parent、left、right，不会再比较 b 的 stride；compare_f 的类型是 int (*)(void *a, void *b)，skew_heap_merge 内部用 comp(a, b) == -1 判断 a 是否作为堆根，所以比较函数只能返回 -1、0、1。
+   struct run_queue { list_entry_t run_list; unsigned int proc_num; int max_time_slice; skew_heap_entry_t *lab6_run_pool; };   // lab6_run_pool 是堆根，队列为空时为 NULL
+   struct proc_struct 中与调度有关的字段：skew_heap_entry_t lab6_run_pool（进程在堆中的节点）、uint32_t lab6_stride、uint32_t lab6_priority、int time_slice、struct run_queue *rq、volatile bool need_resched。成员 A 的 alloc_proc 已把新进程初始化为 rq=NULL、time_slice=0、skew_heap_init(&proc->lab6_run_pool)、lab6_stride=0、lab6_priority=0。lab6_priority 由用户态 lab6_setpriority 设置，设置之前为 0。le2proc(le, member) 由链表或堆节点还原 proc_struct 指针。
+3) 框架如何调用这五个接口（sched.c，由成员 A 保证）：
+   - sched_init：rq->max_time_slice = MAX_TIME_SLICE 后调用 init(rq)；紧接着 Challenge 1 的 sched_class_override 会被调用，未定义 USE_SCHED_* 宏时原样返回，不要改动；
+   - schedule()：need_resched=0；若 current 仍是 RUNNABLE 则 enqueue(current)（idleproc 不入队）；next = pick_next()，非空则 dequeue(next)，为空则运行 idleproc。也就是先 pick_next 再 dequeue，pick_next 执行时进程还在堆里；
+   - wakeup_proc：被唤醒且不是 current 的进程调用 enqueue；
+   - 时钟中断每个 tick 调用 sched_class_proc_tick(current)，idleproc 由框架直接置 need_resched=1，其余进程才会调到 proc_tick。
+4) 评分注入测试（tools/test_lab6.c）对 Stride 的检查：stride_sched_class.name 等于 "stride_scheduler" 且五个函数指针都非空；对一个被 memset 清零的 run_queue 调用 init 后，proc_num==0 且 lab6_run_pool==NULL；两个 mock 进程（pid 101，优先级 1，stride 0；pid 102，优先级 2，stride 100，节点都已 skew_heap_init）依次入队后，proc_num==2 且 lab6_run_pool 非空；pick_next 返回 pid 101，且 101 的 lab6_stride 大于 0；time_slice 为 1 时调用 proc_tick 后 time_slice==0 且 need_resched==1；再依次 dequeue 两个进程后，proc_num==0 且 lab6_run_pool==NULL。
+5) user/priority.c：父进程优先级设为 6，fork 出 5 个子进程，子进程各自把优先级设为 1 到 5，运行到 gettime_msec 超过 2000 后退出；最后按各子进程累计值与第一个子进程的比值打印 sched result。指导书给出的参考输出中，累计值约为 316000、460000、620000、788000、944000，随优先级递增。
+6) 单核系统；enqueue、dequeue、pick_next 都在关中断的临界区内被调用，Stride 内部不需要加锁。
+
+[GUARANTEE]
+- 函数签名必须与 sched_class 中的函数指针类型一致：
+  static int proc_stride_comp_f(void *a, void *b);
+  static void stride_init(struct run_queue *rq);
+  static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+  static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+  static struct proc_struct *stride_pick_next(struct run_queue *rq);
+  static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+  struct sched_class stride_sched_class = { .name = "stride_scheduler", .init = stride_init, ... };
+- BIG_STRIDE 在 default_sched_stride.c 内用 #define 定义为 0x7FFFFFFF。步长最大为 BIG_STRIDE（优先级最小按 1 处理），队列中任意两个进程的 stride 之差不超过最大步长，所以差值小于 2^31，可以用 int32_t 表示；
+- 状态一致性：任意时刻 rq->proc_num 等于堆中的进程节点数；进程在堆中 ⇔ proc->rq == rq；
+- 只修改 lab6_stride、lab6_run_pool、time_slice、rq 和 need_resched，不得修改 lab6_priority。
+
+[SPECIFICATION]
+## proc_stride_comp_f
+Pre-Condition: a、b 分别是两个进程的 lab6_run_pool 节点指针。
+Post-Condition: a 的 stride 小于 b 返回 -1，相等返回 0，大于返回 1。
+Requirements: 先做无符号减法，再把差值转成 int32_t，用差值的符号判断；不得直接比较两个 uint32_t（stride 回绕后顺序会反）；不得直接返回差值本身（skew_heap_merge 只认 -1）。
+## stride_init
+Pre-Condition: rq 指向一个存储空间有效的 run_queue（内容可能是随机值或全 0）。
+Post-Condition: run_list 为空链表，lab6_run_pool==NULL，proc_num==0，max_time_slice==MAX_TIME_SLICE。
+Requirements: max_time_slice 在 init 内部设置，不依赖调用者事先赋值。
+## stride_enqueue
+Pre-Condition: proc 当前不在任何队列中（proc->rq==NULL）。
+Post-Condition: proc 的堆节点已插入 rq->lab6_run_pool，并更新堆根；proc->rq==rq；proc_num 加 1；proc->time_slice 属于 [1, max_time_slice]。
+  Case 1: proc->rq 不为 NULL（重复入队）→ assert 失败。
+  Case 2: proc->time_slice==0（刚创建或刚用完）或大于 max_time_slice（异常值）→ 重置为 max_time_slice。
+  Case 3: 0 < time_slice <= max_time_slice（例如进程中途 yield）→ 保持原值，不得重新装满。
+Requirements: 不得在这里修改 lab6_stride，stride 只在 pick_next 里增加。
+## stride_dequeue
+Pre-Condition: proc 在 rq 中。
+Post-Condition: proc 的节点已从堆中摘除并更新堆根，节点恢复为空节点（skew_heap_init）；proc->rq==NULL；proc_num 减 1；最后一个进程摘除后 lab6_run_pool==NULL。
+  Case 1: proc 不在 rq 中（proc->rq 不等于 rq，或 proc_num 为 0）→ assert 失败。
+Requirements: 摘除堆中任意位置的节点都要用 skew_heap_remove，并接收它返回的新根。
+## stride_pick_next
+Pre-Condition: 无。
+Post-Condition: 返回堆顶进程（用 le2proc 还原），并把它的 lab6_stride 加上步长；不摘除，不改变其他字段。
+  Case 1: 队列为空（lab6_run_pool==NULL）→ 返回 NULL。
+  Case 2: lab6_priority==0 → 按优先级 1 处理，stride 加 BIG_STRIDE，不得做除以 0。
+  Case 3: lab6_priority>0 → stride 加 BIG_STRIDE / lab6_priority。
+Requirements: stride 只能在这里更新；返回的进程仍在堆里，由 schedule() 随后调用 dequeue 摘除。
+## stride_proc_tick
+Pre-Condition: proc 是当前正在运行的非 idle 进程。
+Post-Condition: time_slice 大于 0 时减 1；减到 0 时置 need_resched=1。
+  Case 1: time_slice 已经是 0 → 不得下溢成负数，仍保持 need_resched=1。
+Requirements: 不在这里直接调用 schedule()；重新调度由 trap() 在返回前检查 need_resched 触发。
+## stride_sched_class 与 sched_init
+stride_sched_class 的 name 为 "stride_scheduler"，五个函数指针依次指向上面的五个函数。sched_init 中只把默认调度类改为 &stride_sched_class，启动时应输出 sched class: stride_scheduler。
+
+````
 
 #### 实现迭代过程
 
-本模块共经历 1 轮主要迭代。
+<span style="color:">本模块共经历 1 轮迭代。</span>
 
 ##### 第一次迭代
 
-**遇到的问题：**
+<span style="color:">**遇到的问题：**</span>
 
+1. <span style="color:">stride 更新位置：指导书要求在 `pick_next` 里更新 stride，评分测试在一次 `pick_next` 之后断言 `mock_proc1.lab6_stride > 0`，并且选择顺序以入队时的 stride 为准。对照实验把“加步长”放到 `enqueue` 里，评分测试在 `test_lab6.c` 第 104 行断言失败（`p != NULL && p->pid == 101`）。</span>
+2. <span style="color:">优先级为 0：`alloc_proc` 把新进程的 `lab6_priority` 设为 0，用户进程运行后才通过系统调用设置优先级，所以 `pick_next` 可能遇到优先级为 0 的进程。RISC-V 的整数除以 0 不会触发异常，无符号除法得到全 1（`0xFFFFFFFF`），stride 加上它相当于减 1，而不是加一个大步长。对照实验去掉这一处理后，`priority` 的输出没有变化（`sched result` 仍是 `1 2 3 3 4`），说明这个测试发现不了该问题，只能靠提示词明确写出。</span>
+3. <span style="color:">`pick_next` 修改的是仍在堆里的进程的 stride：`schedule()` 先 `pick_next` 再 `dequeue`，担心修改 stride 会破坏堆的顺序。阅读 `skew_heap_remove` 后确认它只使用被删节点的 `parent`、`left`、`right`，不再比较该节点的 stride，所以在 `pick_next` 里更新是安全的。</span>
 
-**问题解决策略：**
+<span style="color:">**问题解决策略：**</span>
 
+1. <span style="color:">在 `[RELY]` 第 4 条列出评分注入测试对 Stride 的检查，在 `stride_pick_next` 的 Requirements 中规定 stride 只能在 `pick_next` 里更新，`stride_enqueue` 不得修改 stride。</span>
+2. <span style="color:">在 `stride_pick_next` 的 Case 2 写明优先级为 0 按 1 处理，不得做除以 0。</span>
+3. <span style="color:">在 `[RELY]` 第 2、3 条写明 `skew_heap_remove` 的行为和 `schedule()` 先 `pick_next` 再 `dequeue` 的顺序。</span>
 
+#### 指导书要求的分析
 
+<span style="color:">**1. 为什么经过足够多的时间片后，每个进程分到的时间片数与优先级成正比**</span>
+
+<span style="color:">设进程 i 的优先级为 P_i，步长 pass_i = BIG_STRIDE / P_i，到某一时刻共被选中 n_i 次，stride 初值为 0，则它的 stride 等于 n_i × pass_i。</span>
+
+<span style="color:">先说明一个结论：任何时刻，运行队列中最大的 stride 与最小的 stride 之差不超过 PASS_MAX（最大的步长），证明见 2. 提问 1。</span>
+
+<span style="color:">由这个结论，任意两个进程 i、j 满足：|n_i × pass_i - n_j × pass_j| ≤ PASS_MAX。右边是常数，而左边的两项随时间不断增大，所以相对误差趋于 0，也就是 n_i × pass_i ≈ n_j × pass_j，得到 n_i : n_j ≈ pass_j : pass_i = P_i : P_j。因此时间片数与优先级成正比。这里假设进程一直处于可运行状态，并且每次都用完时间片。</span>
+
+<span style="color:">对应到 `priority` 程序：运行 2 秒时 `sched result` 为 `1 2 3 3 4`，运行 20 秒时为 `1 2 3 4 5`，时间越长越接近 1:2:3:4:5，与上面的结论一致。</span>
+
+<span style="color:">**2. 指导书中关于溢出的两个提问**</span>
+
+提问 1（如何证明 STRIDE_MAX - STRIDE_MIN ≤ PASS_MAX）：用归纳法：开始时所有 stride 都是 0，结论成立。每次调度选的是 stride 最小的进程，把它的 stride 加上它的步长（不超过 PASS_MAX）。调度后新的最小值不会比原来的最小值小。如果新的最大值是刚被选中的进程，它等于旧的最小值加上一个步长，与新的最小值之差不超过 PASS_MAX；否则最大值没有变，最小值没有变小，差值不会变大。所以差值始终不超过 PASS_MAX。
+
+提问 2（32 位无符号 stride 下 BIG_STRIDE 取多少才能保证比较正确）：优先级最小为 1，最大步长就是 BIG_STRIDE，任意两个 stride 之差不超过 BIG_STRIDE，要让这个差值用 `int32_t` 表示不出错，必须小于 2^31，所以 BIG_STRIDE 最大取 `0x7FFFFFFF`，本实验就取这个值。
 
 ## 五、测试与验证
 
@@ -1097,6 +1359,17 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 
 主进程输出 `sched result: 1 1 1 1 1`，五个子进程的 `acc` 在 776000~852000 之间、均值 812800，虽优先级不同但获得的 CPU 时间基本均等（各进程相对均值偏差约 ±5%），说明 `RR_proc_tick` 每 tick 的时间片递减和轮转已经生效；最后正常输出 `all user-mode processes have quit.` 与 `init check memory pass.`，末尾 `initproc exit.` 的 panic 是正常收尾。
 
+<span style="color:">**模块三（成员 C）Stride 调度验证：** 以下测试在模块三合入后的完整工程上运行，命令都在 `code` 目录下执行。</span>
+
+| <span style="color:">编号</span> | <span style="color:">测试内容</span> | <span style="color:">运行命令</span> | <span style="color:">预期结果</span> | <span style="color:">截图</span> |
+| --- | --- | --- | --- | --- |
+| <span style="color:">1</span> | <span style="color:">评分测试（含 RR、Stride 注入测试和 priority 等用户程序检查）</span> | <span style="color:">`make grade`</span> | <span style="color:">输出 `RR Scheduler: OK`、`Stride Scheduler: OK`、`check output: OK`，最后一行 `Total Score: 60/60`</span> | <span style="color:">图 5-1</span> |
+| <span style="color:">2</span> | <span style="color:">priority 默认运行（Stride）</span> | <span style="color:">`make qemu`</span> | <span style="color:">输出 `sched class: stride_scheduler`；五个子进程累计值随优先级递增；`sched result: 1 2 3 3 4`</span> | <span style="color:">图 5-2</span> |
+| <span style="color:">3</span> | <span style="color:">延长运行时间的对照</span> | <span style="color:">把 `user/priority.c` 的 `MAX_TIME` 改为 20000，`make clean` 后 `make qemu`</span> | <span style="color:">累计值之比接近 1:2:3:4:5，`sched result: 1 2 3 4 5`；验证后改回 2000</span> | <span style="color:">图 5-3</span> |
+| <span style="color:">4</span> | <span style="color:">RR 对照</span> | <span style="color:">`make clean` 后 `make DEFS+=-DUSE_SCHED_RR qemu`</span> | <span style="color:">输出 `sched class: RR_scheduler`；`sched result: 1 1 1 1 1`</span> | <span style="color:">图 5-4</span> |
+
+<span style="color:">结果分析：Stride 下优先级越高的进程累计值越大，RR 下五个进程的累计值基本相同，说明 Stride 按优先级分配了 CPU。2 秒的测试里总共只有约 40 个时间片，`sched result` 为 `1 2 3 3 4`；运行时间延长到 20 秒后变为 `1 2 3 4 5`，更接近优先级之比。累计值的具体数值与机器速度有关，请以截图为准。</span>
+
 ### 5.2 关键测试截图展示
 
 **1. 模块一：默认 RR 下 priority 测试（成员 A）：**
@@ -1106,6 +1379,24 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 ![RR priority QEMU 输出（二）：priority 的完整输出，可见 sched result: 1 1 1 1 1 与正常收尾](images/lab6_priority_rr_2.png)
 
 注：以上为默认 RR 下的 QEMU 验证；完整 `make grade` 的 60/60、Stride 调度现象与对应截图需等成员 C 完成 Stride 后再补。
+
+**2. 模块三：Stride 调度与 RR 对照测试（成员 C）：**
+
+<span style="color:">make grade 输出：（图 5-1）</span>
+
+![make grade 输出（图 5-1）](images/stride_make_grade.png)
+
+<span style="color:">priority 在 Stride 下的运行结果：（图 5-2）</span>
+
+<img src="images/stride_priority.png" alt="priority 在 Stride 下的运行结果（图 5-2）" width="500">
+
+<span style="color:">MAX_TIME 改为 20000 后的运行结果：（图 5-3）</span>
+
+<img src="images/stride_priority_20s.png" alt="MAX_TIME 改为 20000 后的运行结果（图 5-3，可选）" width="500">
+
+<span style="color:">切回 RR 后的运行结果：（图 5-4）</span>
+
+<img src="images/rr_priority_compare.png" alt="切回 RR 后的运行结果（图 5-4）" width="500">
 
 ## 六、实验总结与收获
 
@@ -1159,3 +1450,4 @@ PRIO 与 SJF 的数值相同，是因为测试程序给“越短的作业越高�
 
 **成员 C（何美璇 2411570）：**
 
+<span style="color:">在本次 AI 协作开发中，我体会到提示词里的每一条约束最好都能对应一个可以验证的现象。写提示词之前，我先读了 `tools/test_lab6.c`、`libs/skew_heap.h` 和指导书中的 Stride 部分，把评分测试对 stride 更新位置、队列清零后初始化等要求写进 `[RELY]` 和 `[SPECIFICATION]`。之后用对照实验确认这些约束确实必要：把 stride 放到入队时更新，评分测试断言失败。这样出错时能很快判断问题出在哪一条约束。另外，2 秒的 `priority` 测试只有约 40 个时间片，`sched result` 是 `1 2 3 3 4`，需要自己判断是实现有错还是测试时间太短；把运行时间延长到 20 秒后结果变成 `1 2 3 4 5`，才确认实现是正确的。AI 生成代码之后，开发者仍要自己设计验证方法并判断输出是否合理。</span>

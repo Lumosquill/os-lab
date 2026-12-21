@@ -52,7 +52,7 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &default_sched_class;
+    sched_class = &stride_sched_class; // lab6 function3：默认调度类由 RR 换成 Stride
 
     sched_class = sched_class_override(sched_class); // Challenge 1：按 -DUSE_SCHED_xxx 切换算法，未定义则不变
     rq = &__rq;
